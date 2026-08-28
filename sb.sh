@@ -2185,9 +2185,19 @@ result_vl_vm_hy_tu() {
     cmhy2pt=$(echo $hy2_ports | tr ':' '-')
     hyps="&mport=$cmhy2pt"
     sbhy2pt=$(echo "$hy2_ports" | grep -o '[0-9]\+:[0-9]\+' | sed 's/.*/"&"/' | paste -sd,)
+    hy2zfport="$hy2_ports"
   else
     hyps=""
     sbhy2pt=""
+    hy2zfport="未添加"
+  fi
+
+  # TUIC parameters
+  tu5_ports=$(iptables -t nat -nL --line 2>/dev/null | grep -w "$port_tu" | awk '{print $8}' | sed 's/dpts://; s/dpt://' | tr '\n' ',' | sed 's/,$//')
+  if [[ -n $tu5_ports ]]; then
+    tu5zfport="$tu5_ports"
+  else
+    tu5zfport="未添加"
   fi
   
   if [[ -f "$SBFOLDER/cert.pem" ]]; then
