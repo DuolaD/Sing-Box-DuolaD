@@ -9499,8 +9499,26 @@ uncronsb() {
 
 lnsb() {
   rm -rf "$SCRIPT_SHORTCUT"
-  cp "$0" "$SCRIPT_SHORTCUT"
-  chmod +x "$SCRIPT_SHORTCUT"
+  if [[ -f "$0" && -s "$0" && "$0" != /dev/fd/* && "$0" != /proc/* && "$0" != "bash" && "$0" != "-bash" && "$0" != "sh" && "$0" != "-sh" ]]; then
+    cp -f "$0" "$SCRIPT_SHORTCUT" 2>/dev/null
+  else
+    [[ -z "$latestV" ]] && get_script_release_info
+    local tmp_sc="/tmp/sb_sc.sh"
+    rm -f "$tmp_sc"
+    if [[ -n "$latestV" && "$latestV" != "$SCRIPT_VERSION" && "$latestV" != "null" ]]; then
+      curl -sSL --retry 2 "https://github.com/DuolaD/Sing-Box-DuolaD/releases/download/${latestV}/sb.sh" -o "$tmp_sc" 2>/dev/null || \
+      curl -sSL --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/${latestV}/sb.sh" -o "$tmp_sc" 2>/dev/null
+    fi
+    if [[ ! -s "$tmp_sc" ]] || ! grep -q "sing-box" "$tmp_sc" 2>/dev/null; then
+      curl -sSL --retry 2 "$SCRIPT_URL" -o "$tmp_sc" 2>/dev/null || \
+      wget -qO "$tmp_sc" "$SCRIPT_URL" 2>/dev/null
+    fi
+    if [[ -s "$tmp_sc" ]] && grep -q "sing-box" "$tmp_sc" 2>/dev/null; then
+      cp -f "$tmp_sc" "$SCRIPT_SHORTCUT" 2>/dev/null
+      rm -f "$tmp_sc"
+    fi
+  fi
+  chmod +x "$SCRIPT_SHORTCUT" 2>/dev/null
 }
 
 get_script_release_info() {
@@ -10642,6 +10660,7 @@ sb() {
   clear
   detect_system
   load_display_settings
+  [[ -f "$SBFOLDER/sb.json" && ! -s "$SCRIPT_SHORTCUT" ]] && lnsb
   white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
   echo -e "${bblue}   _____ _             _                  ${plain}"
   echo -e "${bblue}  / ____(_)           | |                 ${plain}"
