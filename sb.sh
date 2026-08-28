@@ -2184,7 +2184,7 @@ result_vl_vm_hy_tu() {
   if [[ -n $hy2_ports ]]; then
     cmhy2pt=$(echo $hy2_ports | tr ':' '-')
     hyps="&mport=$cmhy2pt"
-    sbhy2pt=$(echo "$hy2_ports" | grep -o '[0-9]\+:[0-9]\+' | sed 's/.*/"&"/' | paste -sd,)
+    sbhy2pt=$(echo "$port_hy2,$hy2_ports" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | awk '!seen[$0]++' | jq -R . | jq -s -c .)
     hy2zfport="$hy2_ports"
   else
     hyps=""
@@ -3192,13 +3192,25 @@ sb_client() {
     local server="$(echo "$3" | tr -d '[]')"
     local port="$4"
     local extra_json="$5"
-    outs=$(echo "$outs" | jq --arg tag "$tag" --arg type "$type" --arg server "$server" --arg port "$port" --argjson extra "$extra_json" \
-      '. + [{
-        "type": $type,
-        "tag": $tag,
-        "server": $server,
-        "server_port": ($port | tonumber)
-      } + $extra]')
+    local server_ports_json="${6:-}"
+    
+    if [[ -n "$server_ports_json" && "$server_ports_json" != "[]" && "$server_ports_json" != "null" ]]; then
+      outs=$(echo "$outs" | jq --arg tag "$tag" --arg type "$type" --arg server "$server" --argjson sports "$server_ports_json" --argjson extra "$extra_json" \
+        '. + [{
+          "type": $type,
+          "tag": $tag,
+          "server": $server,
+          "server_ports": $sports
+        } + $extra]')
+    else
+      outs=$(echo "$outs" | jq --arg tag "$tag" --arg type "$type" --arg server "$server" --arg port "$port" --argjson extra "$extra_json" \
+        '. + [{
+          "type": $type,
+          "tag": $tag,
+          "server": $server,
+          "server_port": ($port | tonumber)
+        } + $extra]')
+    fi
   }
 
   local clash_proxies=""
@@ -3210,11 +3222,17 @@ sb_client() {
     local server="$(echo "$3" | tr -d '[]')"
     local port="$4"
     local extra_yaml="$5"
+    local ports_yaml="${6:-}"
+    
+    local port_line="  port: $port"
+    if [[ -n "$ports_yaml" ]]; then
+      port_line="  ports: $ports_yaml"
+    fi
     
     clash_proxies+="- name: $name
   type: $type
   server: $server
-  port: $port
+$port_line
   udp: true
 $extra_yaml\n\n"
     clash_tags+=("$name")
@@ -3559,14 +3577,15 @@ $cl_tls_caddy
       local cur_hy2_sni="$hy2_name"
       [[ "$cur_cert_type" == "ip" ]] && cur_hy2_sni="$s_addr"
       
-      local ports_array="[]"
-      [[ -n "$sbhy2pt" ]] && ports_array="[$sbhy2pt]"
-      
       local hy2_tls_obj=$(jq -n --arg name "$cur_hy2_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{enabled: true, server_name: $name, insecure: false, alpn: ["h3"]} + (if $is_self and ($cert | length) > 0 then { certificate: [$cert] } else {} end)')
-      local hy2_extra=$(jq -n --arg password "$uuid_hy2" --argjson tls "$hy2_tls_obj" --argjson extra_ports "$ports_array" \
-        '{password: $password, tls: $tls} + (if ($extra_ports | length) > 0 then { server_ports: $extra_ports } else {} end)')
-      add_sb_outbound "hysteria2${suffix}" "hysteria2" "$s_addr" "$port_hy2" "$hy2_extra"
+      local hy2_extra=$(jq -n --arg password "$uuid_hy2" --argjson tls "$hy2_tls_obj" \
+        '{password: $password, tls: $tls}')
+      if [[ -n "$sbhy2pt" && "$sbhy2pt" != "[]" ]]; then
+        add_sb_outbound "hysteria2${suffix}" "hysteria2" "$s_addr" "$port_hy2" "$hy2_extra" "$sbhy2pt"
+      else
+        add_sb_outbound "hysteria2${suffix}" "hysteria2" "$s_addr" "$port_hy2" "$hy2_extra"
+      fi
       
       local cl_hy2_opts="  password: $uuid_hy2
   alpn:
@@ -3579,11 +3598,17 @@ $cl_tls_common"
       fi
       cl_hy2_opts+="
   fast-open: true"
+      
+      local cl_hy2_ports=""
       if [[ -n "$cmhy2pt" ]]; then
-        cl_hy2_opts+="
-  ports: $cmhy2pt"
+        cl_hy2_ports=$(echo "$port_hy2,$cmhy2pt" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | awk '!seen[$0]++' | paste -sd, -)
       fi
-      add_clash_proxy "hysteria2${suffix}" "hysteria2" "$s_addr" "$port_hy2" "$cl_hy2_opts"
+      
+      if [[ -n "$cl_hy2_ports" ]]; then
+        add_clash_proxy "hysteria2${suffix}" "hysteria2" "$s_addr" "$port_hy2" "$cl_hy2_opts" "$cl_hy2_ports"
+      else
+        add_clash_proxy "hysteria2${suffix}" "hysteria2" "$s_addr" "$port_hy2" "$cl_hy2_opts"
+      fi
     done
   fi
 
