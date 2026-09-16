@@ -10313,11 +10313,14 @@ showprotocol() {
       fi
     done
 
+    [[ -z "$extract_dom_jq" ]] && extract_dom_jq='[ (.domain_suffix // [])[]? | select(. != "DuolaD") ]'
+    [[ -z "$extract_geo_jq" ]] && extract_geo_jq='[ (.geosite // [])[]?, ((.rule_set // [])[]? | select(type=="string" and startswith("geosite-")) | sub("^geosite-";"")) ] | map(select(. != "DuolaD"))'
+
     if [ -s "$WARP_INST_FILE" ]; then
       while IFS='|' read -r i_port i_type i_country i_tag i_status; do
         [[ -z "$i_port" || "$i_status" != "running" ]] && continue
-        local cur_domain=$(echo "$clean_json" | jq -r --arg ob "$i_tag" "[ .route.rules[] | select(.outbound == \$ob) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
-        local cur_geo=$(echo "$clean_json" | jq -r --arg ob "$i_tag" "[ .route.rules[] | select(.outbound == \$ob) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+        local cur_domain=$(echo "$clean_json" | jq -r --arg ob "$i_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+        local cur_geo=$(echo "$clean_json" | jq -r --arg ob "$i_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
         local cur_rule=""
         [[ -n "$cur_domain" ]] && cur_rule="$cur_domain"
         if [[ -n "$cur_geo" ]]; then
@@ -10330,11 +10333,48 @@ showprotocol() {
       done < "$WARP_INST_FILE"
     fi
 
+    if [ -s "$SS_INST_FILE" ]; then
+      while IFS='|' read -r s_server s_port s_method s_password s_tag s_status; do
+        [[ -z "$s_server" || "$s_status" != "running" ]] && continue
+        local cur_domain=$(echo "$clean_json" | jq -r --arg ob "$s_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+        local cur_geo=$(echo "$clean_json" | jq -r --arg ob "$s_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+        local cur_rule=""
+        [[ -n "$cur_domain" ]] && cur_rule="$cur_domain"
+        if [[ -n "$cur_geo" ]]; then
+          [[ -n "$cur_rule" ]] && cur_rule="$cur_rule $cur_geo" || cur_rule="$cur_geo"
+        fi
+        if [[ -n "$cur_rule" ]]; then
+          echo -e "动态 [Shadowsocks代理] 通道 [${s_tag}] 分流域名：${yellow}已分流：$cur_rule${plain}"
+          all_unset=false
+        fi
+      done < "$SS_INST_FILE"
+    fi
+
+    if [ -s "$WG_INST_FILE" ]; then
+      while IFS='|' read -r w_endpoint w_pvk w_addrs w_pbk w_psk w_res w_tag w_status; do
+        [[ -z "$w_endpoint" || "$w_status" != "running" ]] && continue
+        local cur_domain=$(echo "$clean_json" | jq -r --arg ob "$w_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+        local cur_geo=$(echo "$clean_json" | jq -r --arg ob "$w_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+        local cur_rule=""
+        [[ -n "$cur_domain" ]] && cur_rule="$cur_domain"
+        if [[ -n "$cur_geo" ]]; then
+          [[ -n "$cur_rule" ]] && cur_rule="$cur_rule $cur_geo" || cur_rule="$cur_geo"
+        fi
+        if [[ -n "$cur_rule" ]]; then
+          echo -e "动态 [WireGuard] 通道 [${w_tag}] 分流域名：${yellow}已分流：$cur_rule${plain}"
+          all_unset=false
+        fi
+      done < "$WG_INST_FILE"
+    fi
+
     if [ -s "$DNS_SNI_INST_FILE" ]; then
-      while IFS='|' read -r r_mode r_port r_target r_domains r_tag r_status r_rule_type; do
+      while IFS='|' read -r r_mode r_port r_target r_domains r_tag r_status r_rule_type r_geosites; do
         [[ -z "$r_mode" || "$r_status" != "running" ]] && continue
-        r_rule_type=${r_rule_type:-"domain"}
-        local cur_rule=$(echo "$r_domains" | tr ',' ' ')
+        local dom_str=$(echo "$r_domains" | tr ',' ' ')
+        local geo_str=$(echo "$r_geosites" | tr ',' ' ')
+        local cur_rule=""
+        [[ -n "$dom_str" ]] && cur_rule="$dom_str"
+        [[ -n "$geo_str" ]] && { [[ -n "$cur_rule" ]] && cur_rule="$cur_rule $geo_str" || cur_rule="$geo_str"; }
         if [[ -n "$cur_rule" ]]; then
           local kind_desc="DNS代理"
           [[ "$r_mode" == "sni" ]] && kind_desc="SNI反代"
