@@ -6967,6 +6967,7 @@ WARP_INST_FILE="$SBFOLDER/warp_instances.conf"
 DNS_SNI_INST_FILE="$SBFOLDER/dns_sni_instances.conf"
 SS_INST_FILE="$SBFOLDER/ss_instances.conf"
 WG_INST_FILE="$SBFOLDER/wg_instances.conf"
+SOCKS5_INST_FILE="$SBFOLDER/socks5_instances.conf"
 
 init_warp_instances_db() {
   mkdir -p "$SBFOLDER"
@@ -7000,6 +7001,9 @@ init_warp_instances_db() {
   if [ ! -f "$WG_INST_FILE" ]; then
     touch "$WG_INST_FILE"
   fi
+  if [ ! -f "$SOCKS5_INST_FILE" ]; then
+    touch "$SOCKS5_INST_FILE"
+  fi
 }
 
 rebuild_singbox_outbounds() {
@@ -7009,7 +7013,7 @@ rebuild_singbox_outbounds() {
   [ -z "$clean_json" ] && return
   
   # 1. 重载 Socks5 & Shadowsocks Outbounds & WireGuard Endpoints
-  local base_outs=$(echo "$clean_json" | jq '[.outbounds[] | del(.domain_strategy) | select(.type != "socks" and (.tag | startswith("ss-out-") | not) and (.tag | startswith("wg-out-") | not))]' 2>/dev/null)
+  local base_outs=$(echo "$clean_json" | jq '[.outbounds[] | del(.domain_strategy) | select(.type != "socks" and (.tag | startswith("ss-out-") | not) and (.tag | startswith("wg-out-") | not) and (.tag | startswith("socks5-out-") | not))]' 2>/dev/null)
   local base_eps=$(echo "$clean_json" | jq '[.endpoints[]? | select((.tag | startswith("wg-out-")) | not)]' 2>/dev/null)
   local socks_outs="[]"
   
@@ -7032,6 +7036,22 @@ rebuild_singbox_outbounds() {
       --argjson port "$def_socks_port" \
       '{type: "socks", tag: "socks-out", server: "127.0.0.1", server_port: $port, version: "5"}')
     socks_outs=$(echo "$socks_outs" | jq --argjson item "$socks_out_item" '. + [$item]')
+  fi
+
+  local socks5_outs="[]"
+  if [ -s "$SOCKS5_INST_FILE" ]; then
+    while IFS='|' read -r s_server s_port s_user s_pass s_tag s_status; do
+      [[ -z "$s_server" || "$s_status" != "running" ]] && continue
+      local socks5_item=$(jq -n \
+        --arg tag "$s_tag" \
+        --arg server "$s_server" \
+        --argjson port "$s_port" \
+        '{type: "socks", tag: $tag, server: $server, server_port: $port, version: "5"}')
+      if [[ -n "$s_user" || -n "$s_pass" ]]; then
+        socks5_item=$(echo "$socks5_item" | jq --arg user "$s_user" --arg pass "$s_pass" '. + {username: $user, password: $pass}')
+      fi
+      socks5_outs=$(echo "$socks5_outs" | jq --argjson item "$socks5_item" '. + [$item]')
+    done < "$SOCKS5_INST_FILE"
   fi
 
   local ss_outs="[]"
@@ -7078,7 +7098,7 @@ rebuild_singbox_outbounds() {
     done < "$WG_INST_FILE"
   fi
   
-  local tmp_json=$(echo "$clean_json" | jq --argjson s "$socks_outs" --argjson ss "$ss_outs" --argjson wge "$wg_eps" --argjson b "$base_outs" --argjson e "$base_eps" '.outbounds = ($b + $s + $ss) | .endpoints = ($e + $wge)')
+  local tmp_json=$(echo "$clean_json" | jq --argjson s "$socks_outs" --argjson s5 "$socks5_outs" --argjson ss "$ss_outs" --argjson wge "$wg_eps" --argjson b "$base_outs" --argjson e "$base_eps" '.outbounds = ($b + $s + $s5 + $ss) | .endpoints = ($e + $wge)')
 
   if ! echo "$tmp_json" | jq -e '(.outbounds[]? | select(.tag == "warp-out")), (.endpoints[]? | select(.tag == "warp-out"))' >/dev/null 2>&1; then
     local warp_out_item='{"type":"direct","tag":"warp-out"}'
@@ -7696,7 +7716,7 @@ changef() {
   declare -A inst_line_nums
   
   local has_dyn=0
-  if [[ -s "$WARP_INST_FILE" || -s "$DNS_SNI_INST_FILE" || -s "$SS_INST_FILE" || -s "$WG_INST_FILE" ]]; then
+  if [[ -s "$WARP_INST_FILE" || -s "$DNS_SNI_INST_FILE" || -s "$SS_INST_FILE" || -s "$WG_INST_FILE" || -s "$SOCKS5_INST_FILE" ]]; then
     has_dyn=1
     echo -e "\n${blue}【已检测到的出栈通道】${plain}"
   fi
@@ -7725,6 +7745,30 @@ changef() {
       inst_kinds[$dyn_idx]="socks"
       ((dyn_idx++))
     done < "$WARP_INST_FILE"
+  fi
+
+  if [ -s "$SOCKS5_INST_FILE" ]; then
+    while IFS='|' read -r s_server s_port s_user s_pass s_tag s_status; do
+      [[ -z "$s_server" || "$s_status" != "running" ]] && continue
+      local cur_domain=$(echo "$clean_json" | jq -r --arg ob "$s_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+      local cur_geo=$(echo "$clean_json" | jq -r --arg ob "$s_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+      local cur_rule=""
+      [[ -n "$cur_domain" ]] && cur_rule="$cur_domain"
+      if [[ -n "$cur_geo" ]]; then
+        [[ -n "$cur_rule" ]] && cur_rule="$cur_rule $cur_geo" || cur_rule="$cur_geo"
+      fi
+      local fl_status=""
+      if [[ -z "$cur_rule" ]]; then
+        fl_status="${yellow}未分流${plain}"
+      else
+        fl_status="${yellow}已分流：$cur_rule${plain}"
+      fi
+      green "$dyn_idx：重置 [Socks5代理] 通道 [$s_tag] (目标:${s_server}:${s_port}) 分流 $fl_status"
+      inst_tags[$dyn_idx]="$s_tag"
+      inst_descs[$dyn_idx]="$s_tag(目标:${s_server}:${s_port})"
+      inst_kinds[$dyn_idx]="socks5"
+      ((dyn_idx++))
+    done < "$SOCKS5_INST_FILE"
   fi
 
   if [ -s "$SS_INST_FILE" ]; then
@@ -7810,12 +7854,12 @@ changef() {
   readp "请选择:" menu
   
   if [ "$menu" = "1" ]; then
-    readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu
-    if [ "$menu" = "1" ]; then
+    readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu_type
+    if [ "$menu_type" = "1" ]; then
       readp "每个域名之间留空格，回车跳过表示重置清空 WARP-WireGuard IPv4 的分流通道:" w4flym
       update_routing_rule "w4" "domain_suffix" "$w4flym"
       restartsb && changef
-    elif [ "$menu" = "2" ]; then
+    elif [ "$menu_type" = "2" ]; then
       readp "每个域名之间留空格，回车跳过表示重置清空 WARP-WireGuard IPv4 的分流通道:" w4flym
       update_routing_rule "w4" "geosite" "$w4flym"
       restartsb && changef
@@ -7823,12 +7867,12 @@ changef() {
       changef
     fi
   elif [ "$menu" = "2" ]; then
-    readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu
-    if [ "$menu" = "1" ]; then
+    readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu_type
+    if [ "$menu_type" = "1" ]; then
       readp "每个域名之间留空格，回车跳过表示重置清空 WARP-WireGuard IPv6 的分流通道:" w6flym
       update_routing_rule "w6" "domain_suffix" "$w6flym"
       restartsb && changef
-    elif [ "$menu" = "2" ]; then
+    elif [ "$menu_type" = "2" ]; then
       readp "每个域名之间留空格，回车跳过表示重置清空 WARP-WireGuard IPv6 的分流通道:" w6flym
       update_routing_rule "w6" "geosite" "$w6flym"
       restartsb && changef
@@ -7836,12 +7880,12 @@ changef() {
       changef
     fi
   elif [ "$menu" = "3" ]; then
-    readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu
-    if [ "$menu" = "1" ]; then
+    readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu_type
+    if [ "$menu_type" = "1" ]; then
       readp "每个域名之间留空格，回车跳过表示重置清空 VPS 本地 IPv4 的分流通道:" ad4flym
       update_routing_rule "ad4" "domain_suffix" "$ad4flym"
       restartsb && changef
-    elif [ "$menu" = "2" ]; then
+    elif [ "$menu_type" = "2" ]; then
       readp "每个域名之间留空格，回车跳过表示重置清空 VPS 本地 IPv4 的分流通道:" ad4flym
       update_routing_rule "ad4" "geosite" "$ad4flym"
       restartsb && changef
@@ -7849,12 +7893,12 @@ changef() {
       changef
     fi
   elif [ "$menu" = "4" ]; then
-    readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu
-    if [ "$menu" = "1" ]; then
+    readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu_type
+    if [ "$menu_type" = "1" ]; then
       readp "每个域名之间留空格，回车跳过表示重置清空 VPS 本地 IPv6 的分流通道:" ad6flym
       update_routing_rule "ad6" "domain_suffix" "$ad6flym"
       restartsb && changef
-    elif [ "$menu" = "2" ]; then
+    elif [ "$menu_type" = "2" ]; then
       readp "每个域名之间留空格，回车跳过表示重置清空 VPS 本地 IPv6 的分流通道:" ad6flym
       update_routing_rule "ad6" "geosite" "$ad6flym"
       restartsb && changef
@@ -7866,7 +7910,7 @@ changef() {
     local target_desc="${inst_descs[$menu]}"
     local kind="${inst_kinds[$menu]}"
 
-    if [[ "$kind" == "socks" || "$kind" == "shadowsocks" || "$kind" == "wireguard" ]]; then
+    if [[ "$kind" == "socks" || "$kind" == "shadowsocks" || "$kind" == "wireguard" || "$kind" == "socks5" ]]; then
       readp "1: 使用后缀域名方式\n2: 使用 规则集/rule-set 方式\n3: 返回上层\n请选择:" menu_type
       if [ "$menu_type" = "1" ]; then
         readp "每个域名之间留空格，回车跳过表示重置清空 [$target_desc] 的分流通道:" dyn_flym
@@ -8193,81 +8237,100 @@ parse_wg_conf() {
   fi
 }
 
-b64_decode_ss() {
-  local input="$1"
-  input=$(echo "$input" | tr '_-' '/+')
-  local mod=$((${#input} % 4))
-  if [ $mod -eq 2 ]; then
-    input="${input}=="
-  elif [ $mod -eq 3 ]; then
-    input="${input}="
-  fi
-  echo "$input" | base64 -d 2>/dev/null || echo "$input" | base64 --decode 2>/dev/null || openssl base64 -d -A <<< "$input" 2>/dev/null
-}
-
-parse_ss_link() {
+parse_socks5_link() {
   local uri="$1"
   uri=$(echo "$uri" | tr -d '\r\n' | sed 's/^[ \t]*//;s/[ \t]*$//')
-  
-  if [[ "$uri" != ss://* ]]; then
-    return 1
-  fi
-  
-  local main_part="${uri#ss://}"
-  local tag=""
-  
-  if [[ "$main_part" == *"#"* ]]; then
-    tag="${main_part#*#}"
-    main_part="${main_part%%#*}"
-  fi
-  
-  tag=$(printf '%b' "${tag//%/\\x}" 2>/dev/null || echo "$tag")
-  main_part="${main_part%%\?*}"
-  
-  local method=""
-  local password=""
+
   local host=""
   local port=""
-  
-  if [[ "$main_part" == *"@"* ]]; then
-    local userinfo="${main_part%%@*}"
-    local host_port="${main_part#*@}"
-    
-    if [[ "$userinfo" == *":"* ]]; then
-      method="${userinfo%%:*}"
-      password="${userinfo#*:}"
-    else
-      local decoded=$(b64_decode_ss "$userinfo")
-      if [[ "$decoded" == *":"* ]]; then
-        method="${decoded%%:*}"
-        password="${decoded#*:}"
-      fi
+  local user=""
+  local pass=""
+  local tag=""
+
+  if [[ "$uri" == tg://socks\?* || "$uri" == "https://t.me/socks?"* || "$uri" == "tg://proxy?"* ]]; then
+    local query="&${uri#*\?}&"
+    host=$(echo "$query" | sed -n 's/.*[&?]server=\([^&]*\).*/\1/p')
+    port=$(echo "$query" | sed -n 's/.*[&?]port=\([^&]*\).*/\1/p')
+    user=$(echo "$query" | sed -n 's/.*[&?]user=\([^&]*\).*/\1/p')
+    pass=$(echo "$query" | sed -n 's/.*[&?]pass=\([^&]*\).*/\1/p')
+    tag="tg-socks5"
+  elif [[ "$uri" == socks5://* || "$uri" == socks://* ]]; then
+    local main_part="${uri#*://}"
+    if [[ "$main_part" == *"#"* ]]; then
+      tag="${main_part#*#}"
+      main_part="${main_part%%#*}"
     fi
-    
-    if [[ "$host_port" == *":"* ]]; then
-      host="${host_port%:*}"
-      port="${host_port##*:}"
+    tag=$(printf '%b' "${tag//%/\\x}" 2>/dev/null || echo "$tag")
+    main_part="${main_part%%\?*}"
+
+    if [[ "$main_part" != *"@"* && "$main_part" != *":"* ]]; then
+      local decoded=$(b64_decode_ss "$main_part")
+      [[ -n "$decoded" ]] && main_part="$decoded"
     fi
-  else
-    local decoded=$(b64_decode_ss "$main_part")
-    if [[ "$decoded" == *"@"* ]]; then
-      local userinfo="${decoded%%@*}"
-      local host_port="${decoded#*@}"
+
+    if [[ "$main_part" == *"@"* ]]; then
+      local userinfo="${main_part%%@*}"
+      local host_port="${main_part#*@}"
+
       if [[ "$userinfo" == *":"* ]]; then
-        method="${userinfo%%:*}"
-        password="${userinfo#*:}"
+        user="${userinfo%%:*}"
+        pass="${userinfo#*:}"
+      else
+        local decoded_u=$(b64_decode_ss "$userinfo")
+        if [[ "$decoded_u" == *":"* ]]; then
+          user="${decoded_u%%:*}"
+          pass="${decoded_u#*:}"
+        else
+          user="$userinfo"
+        fi
       fi
-      if [[ "$host_port" == *":"* ]]; then
+
+      if [[ "$host_port" == *"["*"]"* ]]; then
+        host="${host_port%\]*}"
+        host="${host#*\[}"
+        port="${host_port##*:}"
+      elif [[ "$host_port" == *":"* ]]; then
         host="${host_port%:*}"
         port="${host_port##*:}"
       fi
+    else
+      if [[ "$main_part" == *"["*"]"* ]]; then
+        host="${main_part%\]*}"
+        host="${host#*\[}"
+        port="${main_part##*:}"
+      elif [[ "$main_part" == *":"* ]]; then
+        host="${main_part%:*}"
+        port="${main_part##*:}"
+      else
+        local decoded_all=$(b64_decode_ss "$main_part")
+        if [[ "$decoded_all" == *"@"* ]]; then
+          local u_info="${decoded_all%%@*}"
+          local hp="${decoded_all#*@}"
+          user="${u_info%%:*}"
+          pass="${u_info#*:}"
+          if [[ "$hp" == *"["*"]"* ]]; then
+            host="${hp%\]*}"
+            host="${host#*\[}"
+          else
+            host="${hp%:*}"
+          fi
+          port="${hp##*:}"
+        elif [[ "$decoded_all" == *":"* ]]; then
+          host="${decoded_all%:*}"
+          port="${decoded_all##*:}"
+        fi
+      fi
     fi
+  else
+    return 1
   fi
 
   host=$(echo "$host" | sed 's/^\[//;s/\]$//')
+  user=$(printf '%b' "${user//%/\\x}" 2>/dev/null || echo "$user")
+  pass=$(printf '%b' "${pass//%/\\x}" 2>/dev/null || echo "$pass")
 
-  if [[ -n "$host" && -n "$port" && -n "$method" && -n "$password" ]]; then
-    echo "${host}|${port}|${method}|${password}|${tag}"
+  if [[ -n "$host" && -n "$port" && "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]]; then
+    echo "${host}|${port}|${user}|${pass}|${tag}"
     return 0
   else
     return 1
@@ -8278,16 +8341,18 @@ parse_ss_link() {
     init_warp_instances_db
     
     local has_socks=0
+    local has_socks5=0
     local has_ss=0
     local has_wg=0
     local has_dns_sni=0
     [[ -s "$WARP_INST_FILE" ]] && has_socks=1
+    [[ -s "$SOCKS5_INST_FILE" ]] && has_socks5=1
     [[ -s "$SS_INST_FILE" ]] && has_ss=1
     [[ -s "$WG_INST_FILE" ]] && has_wg=1
     [[ -s "$DNS_SNI_INST_FILE" ]] && has_dns_sni=1
 
     echo -e "${blue}----------------------------------------------------------------------------------${plain}"
-    if [[ $has_socks -eq 0 && $has_ss -eq 0 && $has_wg -eq 0 && $has_dns_sni -eq 0 ]]; then
+    if [[ $has_socks -eq 0 && $has_socks5 -eq 0 && $has_ss -eq 0 && $has_wg -eq 0 && $has_dns_sni -eq 0 ]]; then
       echo -e "${yellow} 暂无运行中的 出站代理实例 或分流规则。${plain}"
     else
       local count=1
@@ -8305,6 +8370,20 @@ parse_ss_link() {
             "$count" "$type_str" "$target_str" "$tag_str" "已启动"
           ((count++))
         done < "$WARP_INST_FILE"
+      fi
+
+      if [[ $has_socks5 -eq 1 ]]; then
+        while IFS='|' read -r s_server s_port s_user s_pass s_tag s_status; do
+          [[ -z "$s_server" ]] && continue
+          local type_str="Socks5"
+          local target_str="目标: ${s_server}:${s_port}"
+          local tag_str="Tag: $s_tag"
+          [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
+          [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
+          printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
+            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+          ((count++))
+        done < "$SOCKS5_INST_FILE"
       fi
 
       if [[ $has_ss -eq 1 ]]; then
@@ -8387,8 +8466,9 @@ parse_ss_link() {
     yellow "4: SNI 反向代理"
     yellow "5: Shadowsocks 远程代理节点"
     yellow "6: WireGuard 远程代理节点"
+    yellow "7: Socks5 远程代理节点"
     yellow "0: 返回"
-    readp "请选择【0-6】:" sub_mode
+    readp "请选择【0-7】:" sub_mode
 
     local inst_type=""
     local inst_country="local"
@@ -8612,6 +8692,69 @@ parse_ss_link() {
       green "WireGuard 代理服务 [$wg_tag] 已成功创建！请前往【主菜单 5】绑定域名分流规则。"
       sleep 2
       return
+
+    elif [ "$sub_mode" = "7" ]; then
+      echo -e "\n${blue}【添加 Socks5 远程代理节点实例】${plain}"
+      green "1: 粘贴 socks5:// 链接一键解析导入 (推荐)"
+      green "2: 手动输入配置参数 (IP/域名、端口、用户名、密码)"
+      green "0: 返回"
+      readp "请选择输入方式【0-2】 (默认 1):" s5_input_mode
+      s5_input_mode=${s5_input_mode:-1}
+
+      local s5_server=""
+      local s5_port=""
+      local s5_user=""
+      local s5_password=""
+      local s5_custom_tag=""
+
+      if [ "$s5_input_mode" = "1" ]; then
+        readp "请粘贴 socks5:// 或 socks:// 链接:" s5_link_str
+        [[ -z "$s5_link_str" ]] && red "链接不能为空！" && return
+        
+        local parsed=$(parse_socks5_link "$s5_link_str")
+        if [ -z "$parsed" ]; then
+          red "解析 Socks5 链接失败！请检查链接格式是否正确。"
+          return
+        fi
+
+        s5_server=$(echo "$parsed" | cut -d'|' -f1)
+        s5_port=$(echo "$parsed" | cut -d'|' -f2)
+        s5_user=$(echo "$parsed" | cut -d'|' -f3)
+        s5_password=$(echo "$parsed" | cut -d'|' -f4)
+        s5_custom_tag=$(echo "$parsed" | cut -d'|' -f5)
+
+        green "解析成功："
+        blue "  服务器: $s5_server"
+        blue "  端口:   $s5_port"
+        [[ -n "$s5_user" ]] && blue "  用户名: $s5_user" || blue "  用户名: (无)"
+        [[ -n "$s5_password" ]] && blue "  密码:   [已解析]" || blue "  密码:   (无)"
+        [[ -n "$s5_custom_tag" ]] && blue "  备注:   $s5_custom_tag"
+
+      elif [ "$s5_input_mode" = "2" ]; then
+        readp "输入远程 Socks5 服务器地址 (IP 或 域名): " s5_server
+        [[ -z "$s5_server" ]] && red "服务器地址不能为空！" && return
+        
+        readp "输入远程 Socks5 服务器端口 (默认 1080): " s5_port
+        s5_port=${s5_port:-1080}
+
+        readp "输入认证用户名 (可选，无则回车跳过): " s5_user
+        readp "输入认证密码 (可选，无则回车跳过): " s5_password
+      else
+        return
+      fi
+
+      local clean_server=$(echo "$s5_server" | tr ':' '-' | tr -d '[]')
+      local s5_tag="socks5-out-${clean_server}-${s5_port}"
+      if [ -s "$SOCKS5_INST_FILE" ] && grep -q "|${s5_tag}|" "$SOCKS5_INST_FILE"; then
+        s5_tag="${s5_tag}-$(date +%s)"
+      fi
+
+      echo "${s5_server}|${s5_port}|${s5_user}|${s5_password}|${s5_tag}|running" >> "$SOCKS5_INST_FILE"
+      rebuild_singbox_outbounds
+      restartsb
+      green "Socks5 代理服务 [$s5_tag] 已成功创建！请前往【主菜单 5】绑定域名分流规则。"
+      sleep 2
+      return
     else
       return
     fi
@@ -8715,14 +8858,16 @@ parse_ss_link() {
   remove_instance() {
     list_warp_instances
     local total_socks=0
+    local total_socks5=0
     local total_ss=0
     local total_wg=0
     local total_dns_sni=0
     [[ -s "$WARP_INST_FILE" ]] && total_socks=$(grep -c '|' "$WARP_INST_FILE")
+    [[ -s "$SOCKS5_INST_FILE" ]] && total_socks5=$(grep -c '|' "$SOCKS5_INST_FILE")
     [[ -s "$SS_INST_FILE" ]] && total_ss=$(grep -c '|' "$SS_INST_FILE")
     [[ -s "$WG_INST_FILE" ]] && total_wg=$(grep -c '|' "$WG_INST_FILE")
     [[ -s "$DNS_SNI_INST_FILE" ]] && total_dns_sni=$(grep -c '|' "$DNS_SNI_INST_FILE")
-    local total_count=$((total_socks + total_ss + total_wg + total_dns_sni))
+    local total_count=$((total_socks + total_socks5 + total_ss + total_wg + total_dns_sni))
 
     if [[ $total_count -eq 0 ]]; then
       return
@@ -8739,14 +8884,17 @@ parse_ss_link() {
     local pre_del_tag=""
     if [ "$del_idx" -le "$total_socks" ]; then
       pre_del_tag=$(sed -n "${del_idx}p" "$WARP_INST_FILE" | cut -d'|' -f4)
-    elif [ "$del_idx" -le $((total_socks + total_ss)) ]; then
-      local ss_idx=$((del_idx - total_socks))
+    elif [ "$del_idx" -le $((total_socks + total_socks5)) ]; then
+      local s5_idx=$((del_idx - total_socks))
+      pre_del_tag=$(sed -n "${s5_idx}p" "$SOCKS5_INST_FILE" | cut -d'|' -f5)
+    elif [ "$del_idx" -le $((total_socks + total_socks5 + total_ss)) ]; then
+      local ss_idx=$((del_idx - total_socks - total_socks5))
       pre_del_tag=$(sed -n "${ss_idx}p" "$SS_INST_FILE" | cut -d'|' -f5)
-    elif [ "$del_idx" -le $((total_socks + total_ss + total_wg)) ]; then
-      local wg_idx=$((del_idx - total_socks - total_ss))
+    elif [ "$del_idx" -le $((total_socks + total_socks5 + total_ss + total_wg)) ]; then
+      local wg_idx=$((del_idx - total_socks - total_socks5 - total_ss))
       pre_del_tag=$(sed -n "${wg_idx}p" "$WG_INST_FILE" | cut -d'|' -f7)
     else
-      local dns_sni_idx=$((del_idx - total_socks - total_ss - total_wg))
+      local dns_sni_idx=$((del_idx - total_socks - total_socks5 - total_ss - total_wg))
       pre_del_tag=$(sed -n "${dns_sni_idx}p" "$DNS_SNI_INST_FILE" | cut -d'|' -f5)
     fi
 
@@ -8775,22 +8923,29 @@ parse_ss_link() {
       rm -rf "$SBFOLDER/warp_inst_${del_port}"
       jq --arg ob "$del_tag" '.route.rules = [.route.rules[] | select(.outbound != $ob)]' "$SBFOLDER/sb.json" > /tmp/sb.json 2>/dev/null && mv /tmp/sb.json "$SBFOLDER/sb.json"
       green "实例 [$del_tag] 已成功停止并删除！"
-    elif [ "$del_idx" -le $((total_socks + total_ss)) ]; then
-      local ss_idx=$((del_idx - total_socks))
+    elif [ "$del_idx" -le $((total_socks + total_socks5)) ]; then
+      local s5_idx=$((del_idx - total_socks))
+      local target_line=$(sed -n "${s5_idx}p" "$SOCKS5_INST_FILE")
+      local del_tag=$(echo "$target_line" | cut -d'|' -f5)
+      sed -i "${s5_idx}d" "$SOCKS5_INST_FILE"
+      jq --arg ob "$del_tag" '.route.rules = [.route.rules[] | select(.outbound != $ob)]' "$SBFOLDER/sb.json" > /tmp/sb.json 2>/dev/null && mv /tmp/sb.json "$SBFOLDER/sb.json"
+      green "Socks5 实例 [$del_tag] 已成功删除！"
+    elif [ "$del_idx" -le $((total_socks + total_socks5 + total_ss)) ]; then
+      local ss_idx=$((del_idx - total_socks - total_socks5))
       local target_line=$(sed -n "${ss_idx}p" "$SS_INST_FILE")
       local del_tag=$(echo "$target_line" | cut -d'|' -f5)
       sed -i "${ss_idx}d" "$SS_INST_FILE"
       jq --arg ob "$del_tag" '.route.rules = [.route.rules[] | select(.outbound != $ob)]' "$SBFOLDER/sb.json" > /tmp/sb.json 2>/dev/null && mv /tmp/sb.json "$SBFOLDER/sb.json"
       green "Shadowsocks 实例 [$del_tag] 已成功删除！"
-    elif [ "$del_idx" -le $((total_socks + total_ss + total_wg)) ]; then
-      local wg_idx=$((del_idx - total_socks - total_ss))
+    elif [ "$del_idx" -le $((total_socks + total_socks5 + total_ss + total_wg)) ]; then
+      local wg_idx=$((del_idx - total_socks - total_socks5 - total_ss))
       local target_line=$(sed -n "${wg_idx}p" "$WG_INST_FILE")
       local del_tag=$(echo "$target_line" | cut -d'|' -f7)
       sed -i "${wg_idx}d" "$WG_INST_FILE"
       jq --arg ob "$del_tag" '.route.rules = [.route.rules[] | select(.outbound != $ob)]' "$SBFOLDER/sb.json" > /tmp/sb.json 2>/dev/null && mv /tmp/sb.json "$SBFOLDER/sb.json"
       green "WireGuard 实例 [$del_tag] 已成功删除！"
     else
-      local dns_sni_idx=$((del_idx - total_socks - total_ss - total_wg))
+      local dns_sni_idx=$((del_idx - total_socks - total_socks5 - total_ss - total_wg))
       local target_line=$(sed -n "${dns_sni_idx}p" "$DNS_SNI_INST_FILE")
       local del_tag=$(echo "$target_line" | cut -d'|' -f5)
       sed -i "${dns_sni_idx}d" "$DNS_SNI_INST_FILE"
@@ -8801,6 +8956,86 @@ parse_ss_link() {
     restartsb
     sleep 2
   }
+
+test_socks5_204() {
+  local s5_tag="$1"
+  local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
+  local s5_outbound=$(echo "$clean_json" | jq --arg tag "$s5_tag" '.outbounds[]? | select(.tag == $tag)' 2>/dev/null)
+  if [ -z "$s5_outbound" ] || [ "$s5_outbound" = "null" ]; then
+    echo "未配置 ($s5_tag)"
+    return
+  fi
+
+  local sb_bin=""
+  if [ -f "$SBFOLDER/sing-box" ]; then
+    sb_bin="$SBFOLDER/sing-box"
+  elif command -v sing-box >/dev/null 2>&1; then
+    sb_bin="sing-box"
+  elif [ -f "/var/Sing-Box-DuolaD/sing-box" ]; then
+    sb_bin="/var/Sing-Box-DuolaD/sing-box"
+  fi
+
+  if [ -z "$sb_bin" ]; then
+    echo "未知 (未找到 sing-box 内核)"
+    return
+  fi
+
+  cat <<EOF > /tmp/sb_s5_test.json
+{
+  "log": { "disabled": true, "level": "warn" },
+  "inbounds": [
+    {
+      "type": "socks",
+      "tag": "socks-test",
+      "listen": "127.0.0.1",
+      "listen_port": 49154
+    }
+  ],
+  "outbounds": [
+    $s5_outbound,
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "outbound": "$s5_tag"
+      }
+    ]
+  }
+}
+EOF
+
+  "$sb_bin" run -c /tmp/sb_s5_test.json > /tmp/sb_s5_test.log 2>&1 &
+  local test_pid=$!
+  sleep 1.2
+
+  local http_code=$(curl -s4m4 -o /dev/null -w "%{http_code}" --socks5 127.0.0.1:49154 https://www.google.com/generate_204 2>/dev/null)
+  if [ "$http_code" != "204" ]; then
+    http_code=$(curl -s6m4 -o /dev/null -w "%{http_code}" --socks5 127.0.0.1:49154 https://www.google.com/generate_204 2>/dev/null)
+  fi
+
+  kill -9 $test_pid >/dev/null 2>&1
+  wait $test_pid 2>/dev/null
+
+  if [ "$http_code" = "204" ]; then
+    rm -f /tmp/sb_s5_test.json /tmp/sb_s5_test.log
+    echo "HTTP 204 (连通成功)"
+  else
+    local err_hint=""
+    if [ -f /tmp/sb_s5_test.log ]; then
+      err_hint=$(grep -Ei "error|fail|invalid|FATAL" /tmp/sb_s5_test.log | tail -n 1)
+    fi
+    rm -f /tmp/sb_s5_test.json /tmp/sb_s5_test.log
+    if [ -n "$err_hint" ]; then
+      echo "失败 (HTTP ${http_code:-000} / $err_hint)"
+    else
+      echo "失败 (HTTP ${http_code:-000} / 无法连通)"
+    fi
+  fi
+}
 
 test_wg_custom_204() {
   local wg_tag="$1"
@@ -8907,6 +9142,17 @@ EOF
       done < "$WARP_INST_FILE"
     fi
 
+    if [ -s "$SOCKS5_INST_FILE" ]; then
+      while IFS='|' read -r s_server s_port s_user s_pass s_tag s_status; do
+        [ -z "$s_server" ] && continue
+        count=$((count + 1))
+        socks_list+=("s5_${s_tag}")
+        tag_list+=("$s_tag")
+        type_list+=("Socks5")
+        target_list+=("目标: ${s_server}:${s_port}")
+      done < "$SOCKS5_INST_FILE"
+    fi
+
     if [ -s "$SS_INST_FILE" ]; then
       while IFS='|' read -r s_server s_port s_method s_password s_tag s_status; do
         [ -z "$s_server" ] && continue
@@ -8980,6 +9226,13 @@ EOF
           echo -n -e "测试 [${t}] ... "
           if [[ "$p" == "dns_"* ]]; then
             yellow "跳过 (DNS/SNI 不支持 HTTP 204 测试)"
+          elif [[ "$p" == "s5_"* ]]; then
+            local test_res=$(test_socks5_204 "$t")
+            if [[ "$test_res" == *"204"* ]]; then
+              green "$test_res"
+            else
+              red "$test_res"
+            fi
           elif [[ "$p" == "ss_"* ]]; then
             local test_res=$(test_ss_204 "$t")
             if [[ "$test_res" == *"204"* ]]; then
@@ -9016,6 +9269,13 @@ EOF
         echo -n -e "正在测试 [${t}] ... "
         if [[ "$p" == "dns_"* ]] || [[ "$p" == "sni_"* ]]; then
           yellow "跳过 (DNS/SNI 不支持 HTTP 204 测试)"
+        elif [[ "$p" == "s5_"* ]]; then
+          local test_res=$(test_socks5_204 "$t")
+          if [[ "$test_res" == *"204"* ]]; then
+            green "$test_res"
+          else
+            red "$test_res"
+          fi
         elif [[ "$p" == "ss_"* ]]; then
           local test_res=$(test_ss_204 "$t")
           if [[ "$test_res" == *"204"* ]]; then
@@ -9048,6 +9308,70 @@ EOF
         sleep 1
       fi
     done
+  }
+
+  test_socks5_ip() {
+    local s5_tag="$1"
+    local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
+    local s5_outbound=$(echo "$clean_json" | jq --arg tag "$s5_tag" '.outbounds[]? | select(.tag == $tag)' 2>/dev/null)
+    if [ -z "$s5_outbound" ] || [ "$s5_outbound" = "null" ]; then
+      echo -e "  ├── IPv4 出口: ${red}未配置 ($s5_tag)${plain}"
+      echo -e "  └── IPv6 出口: ${red}未配置 ($s5_tag)${plain}"
+      return
+    fi
+
+    local sb_bin=""
+    if [ -f "$SBFOLDER/sing-box" ]; then
+      sb_bin="$SBFOLDER/sing-box"
+    elif command -v sing-box >/dev/null 2>&1; then
+      sb_bin="sing-box"
+    elif [ -f "/var/Sing-Box-DuolaD/sing-box" ]; then
+      sb_bin="/var/Sing-Box-DuolaD/sing-box"
+    fi
+
+    if [ -z "$sb_bin" ]; then
+      echo -e "  ├── IPv4 出口: ${red}未找到 sing-box 内核${plain}"
+      echo -e "  └── IPv6 出口: ${red}未找到 sing-box 内核${plain}"
+      return
+    fi
+
+    cat <<EOF > /tmp/sb_s5_test.json
+{
+  "log": { "disabled": true, "level": "warn" },
+  "inbounds": [
+    {
+      "type": "socks",
+      "tag": "socks-test",
+      "listen": "127.0.0.1",
+      "listen_port": 49154
+    }
+  ],
+  "outbounds": [
+    $s5_outbound,
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "outbound": "$s5_tag"
+      }
+    ]
+  }
+}
+EOF
+
+    "$sb_bin" run -c /tmp/sb_s5_test.json > /tmp/sb_s5_test.log 2>&1 &
+    local test_pid=$!
+    sleep 1.2
+
+    check_proxy_ip_info 49154
+
+    kill -9 $test_pid >/dev/null 2>&1
+    wait $test_pid 2>/dev/null
+    rm -f /tmp/sb_s5_test.json /tmp/sb_s5_test.log
   }
 
   test_ss_ip() {
@@ -9203,6 +9527,17 @@ EOF
       done < "$WARP_INST_FILE"
     fi
 
+    if [ -s "$SOCKS5_INST_FILE" ]; then
+      while IFS='|' read -r s_server s_port s_user s_pass s_tag s_status; do
+        [ -z "$s_server" ] && continue
+        count=$((count + 1))
+        socks_list+=("s5_${s_tag}")
+        tag_list+=("$s_tag")
+        type_list+=("Socks5")
+        target_list+=("目标: ${s_server}:${s_port}")
+      done < "$SOCKS5_INST_FILE"
+    fi
+
     if [ -s "$SS_INST_FILE" ]; then
       while IFS='|' read -r s_server s_port s_method s_password s_tag s_status; do
         [ -z "$s_server" ] && continue
@@ -9315,6 +9650,8 @@ EOF
         if [[ "$p" == "dns_"* ]] || [[ "$p" == "sni_"* ]]; then
           yellow "  ├── [DNS/SNI 代理不支持 IP 检测]"
           yellow "  └── [DNS/SNI 代理不支持 IP 检测]"
+        elif [[ "$p" == "s5_"* ]]; then
+          test_socks5_ip "$t"
         elif [[ "$p" == "ss_"* ]]; then
           test_ss_ip "$t"
         elif [[ "$p" == "wg_"* ]]; then
@@ -9359,6 +9696,7 @@ EOF
         sed -i 'd' "$DNS_SNI_INST_FILE"
         sed -i 'd' "$SS_INST_FILE"
         sed -i 'd' "$WG_INST_FILE"
+        sed -i 'd' "$SOCKS5_INST_FILE"
         ps -ef | grep -E '[s]bwpph|[w]arp-plus|[g]ost|[u]sque' | awk '{print $2}' | xargs kill -9 2>/dev/null
         rm -f "$SBFOLDER"/usque_*.json
         rebuild_singbox_outbounds
@@ -10081,15 +10419,17 @@ showprotocol() {
 
     init_warp_instances_db
     local has_socks=0
+    local has_socks5=0
     local has_ss=0
     local has_wg=0
     local has_dns_sni=0
     [[ -s "$WARP_INST_FILE" ]] && has_socks=1
+    [[ -s "$SOCKS5_INST_FILE" ]] && has_socks5=1
     [[ -s "$SS_INST_FILE" ]] && has_ss=1
     [[ -s "$WG_INST_FILE" ]] && has_wg=1
     [[ -s "$DNS_SNI_INST_FILE" ]] && has_dns_sni=1
 
-    if [[ $has_socks -eq 0 && $has_ss -eq 0 && $has_wg -eq 0 && $has_dns_sni -eq 0 ]]; then
+    if [[ $has_socks -eq 0 && $has_socks5 -eq 0 && $has_ss -eq 0 && $has_wg -eq 0 && $has_dns_sni -eq 0 ]]; then
       echo -e "已出站通道状态：${yellow}未启动/无代理实例${plain}"
       if [[ "$SHOW_PROTO_INFO" == "1" || "$SHOW_ROUTE_INFO" == "1" ]]; then
         echo -e "${blue}----------------------------------------------------------------------------------${plain}"
@@ -10097,6 +10437,7 @@ showprotocol() {
     else
       local total_count=0
       [[ $has_socks -eq 1 ]] && total_count=$((total_count + $(grep -c '|' "$WARP_INST_FILE")))
+      [[ $has_socks5 -eq 1 ]] && total_count=$((total_count + $(grep -c '|' "$SOCKS5_INST_FILE")))
       [[ $has_ss -eq 1 ]] && total_count=$((total_count + $(grep -c '|' "$SS_INST_FILE")))
       [[ $has_wg -eq 1 ]] && total_count=$((total_count + $(grep -c '|' "$WG_INST_FILE")))
       [[ $has_dns_sni -eq 1 ]] && total_count=$((total_count + $(grep -c '|' "$DNS_SNI_INST_FILE")))
@@ -10117,6 +10458,20 @@ showprotocol() {
             "$count" "$type_str" "$target_str" "$tag_str" "已启动"
           ((count++))
         done < "$WARP_INST_FILE"
+      fi
+
+      if [[ $has_socks5 -eq 1 ]]; then
+        while IFS='|' read -r s_server s_port s_user s_pass s_tag s_status; do
+          [[ -z "$s_server" ]] && continue
+          local type_str="Socks5"
+          local target_str="目标: ${s_server}:${s_port}"
+          local tag_str="Tag: $s_tag"
+          [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
+          [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
+          printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
+            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+          ((count++))
+        done < "$SOCKS5_INST_FILE"
       fi
 
       if [[ $has_ss -eq 1 ]]; then
@@ -10331,6 +10686,23 @@ showprotocol() {
           all_unset=false
         fi
       done < "$WARP_INST_FILE"
+    fi
+
+    if [ -s "$SOCKS5_INST_FILE" ]; then
+      while IFS='|' read -r s_server s_port s_user s_pass s_tag s_status; do
+        [[ -z "$s_server" || "$s_status" != "running" ]] && continue
+        local cur_domain=$(echo "$clean_json" | jq -r --arg ob "$s_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+        local cur_geo=$(echo "$clean_json" | jq -r --arg ob "$s_tag" "[ .route.rules[]? | select(.outbound == \$ob) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+        local cur_rule=""
+        [[ -n "$cur_domain" ]] && cur_rule="$cur_domain"
+        if [[ -n "$cur_geo" ]]; then
+          [[ -n "$cur_rule" ]] && cur_rule="$cur_rule $cur_geo" || cur_rule="$cur_geo"
+        fi
+        if [[ -n "$cur_rule" ]]; then
+          echo -e "动态 [Socks5代理] 通道 [${s_tag}] 分流域名：${yellow}已分流：$cur_rule${plain}"
+          all_unset=false
+        fi
+      done < "$SOCKS5_INST_FILE"
     fi
 
     if [ -s "$SS_INST_FILE" ]; then
