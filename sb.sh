@@ -7191,9 +7191,9 @@ rebuild_singbox_outbounds() {
 
       # 3. 构造 DNS Server 条目
       if [[ "$r_mode" == "dns" ]]; then
-        local dns_ip=$(echo "$r_target" | cut -d':' -f1)
-        local dns_p=$(echo "$r_target" | cut -d':' -f2)
-        dns_p=${dns_p:-53}
+        # 目标格式为 IP:端口，IPv6 地址本身含冒号，只能去掉最后一段；端口以单独保存的 r_port 为准
+        local dns_ip=$(echo "${r_target%:*}" | tr -d '[]')
+        local dns_p=${r_port:-53}
 
         local d_serv=$(jq -n --arg tag "$r_tag" --arg server "$dns_ip" --argjson port "$dns_p" \
           '{tag: $tag, type: "udp", server: $server, server_port: $port}')
@@ -8218,13 +8218,14 @@ parse_socks5_link() {
 
     elif [ "$sub_mode" = "3" ]; then
       echo -e "\n${blue}【添加 DNS 代理服务实例】${plain}"
-      readp "输入自定义 DNS 服务器 IP (例如 1.2.3.4): " dns_ip
+      readp "输入自定义 DNS 服务器 IP (例如 1.2.3.4 或 2606:4700:4700::1111): " dns_ip
+      dns_ip=$(echo "$dns_ip" | tr -d '[] ')
       [[ -z "$dns_ip" ]] && red "IP 不能为空！" && return
       readp "输入 DNS 端口 (默认 53): " dns_port
       dns_port=${dns_port:-53}
 
       local dns_tag="dns-udp-${dns_ip}-${dns_port}"
-      echo "dns|${dns_port}|${dns_ip}:${dns_port}||${dns_tag}|running|domain|" >> "$DNS_SNI_INST_FILE"
+      echo "dns|${dns_port}|$(format_uri_host "$dns_ip"):${dns_port}||${dns_tag}|running|domain|" >> "$DNS_SNI_INST_FILE"
       rebuild_singbox_outbounds
       restartsb
       green "DNS 代理服务 [$dns_tag] 已成功创建！请前往【主菜单 5】绑定域名分流规则。"
