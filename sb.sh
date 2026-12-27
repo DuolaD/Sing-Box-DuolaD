@@ -808,9 +808,9 @@ inssbjsonser() {
     [[ -n "$cur_sid" ]] && short_id="$cur_sid"
   fi
 
-  # Reality key fallbacks if empty
-  if [[ -z "$private_key" && -f "$SBFOLDER/private.key" ]]; then
-    private_key=$(cat "$SBFOLDER/private.key" 2>/dev/null)
+  # Reality key fallbacks if empty (private.key 是 TLS 证书私钥，不可混用)
+  if [[ -z "$private_key" && -f "$SBFOLDER/reality_private.key" ]]; then
+    private_key=$(cat "$SBFOLDER/reality_private.key" 2>/dev/null)
   fi
   if [[ -z "$public_key" && -f "$SBFOLDER/public.key" ]]; then
     public_key=$(cat "$SBFOLDER/public.key" 2>/dev/null)
@@ -6303,7 +6303,7 @@ modify_protocol_config() {
       jq --arg priv "$private_key" --arg pub "$public_key" --arg sid "$short_id" \
          '.inbounds[0].tls.reality.private_key = $priv | .inbounds[0].tls.reality.short_id = [$sid]' \
          "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
-      echo "$private_key" > "$SBFOLDER/private.key"
+      echo "$private_key" > "$SBFOLDER/reality_private.key"
       echo "$public_key" > "$SBFOLDER/public.key"
       config_changed=true
       blue "Reality 密钥对更换完成！"
@@ -6742,11 +6742,16 @@ add_protocol() {
     fi
 
     if [[ "$sel_var" == "vl_re" || "$sel_var" == "vl_h2_re" ]]; then
-      if [[ -z "$public_key" ]]; then
+      # 沿用现有 Reality 密钥；私钥或公钥缺失时重新生成一对，避免两者不匹配
+      private_key=$(echo "$clean_json" | jq -r 'first(.inbounds[]?.tls.reality.private_key | select(. != null and . != "")) // empty' 2>/dev/null)
+      [[ -z "$private_key" ]] && private_key=$(cat "$SBFOLDER/reality_private.key" 2>/dev/null)
+      public_key=$(cat "$SBFOLDER/public.key" 2>/dev/null)
+      [[ -z "$short_id" ]] && short_id=$(openssl rand -hex 8)
+      if [[ -z "$private_key" || -z "$public_key" ]]; then
         local reality_keys=$("$SBFOLDER/sing-box" generate reality-keypair)
         private_key=$(echo "$reality_keys" | awk '/PrivateKey/{print $NF}' | tr -d '"')
         public_key=$(echo "$reality_keys" | awk '/PublicKey/{print $NF}' | tr -d '"')
-        echo "$private_key" > "$SBFOLDER/private.key"
+        echo "$private_key" > "$SBFOLDER/reality_private.key"
         echo "$public_key" > "$SBFOLDER/public.key"
         short_id=$(openssl rand -hex 8)
         init_reality_fps
@@ -10718,7 +10723,7 @@ installsingbox() {
     reality_keys=$("$SBFOLDER/sing-box" generate reality-keypair)
     private_key=$(echo "$reality_keys" | awk '/PrivateKey/{print $NF}' | tr -d '"')
     public_key=$(echo "$reality_keys" | awk '/PublicKey/{print $NF}' | tr -d '"')
-    echo "$private_key" > "$SBFOLDER/private.key"
+    echo "$private_key" > "$SBFOLDER/reality_private.key"
     echo "$public_key" > "$SBFOLDER/public.key"
     short_id=$(openssl rand -hex 8)
     init_reality_fps
