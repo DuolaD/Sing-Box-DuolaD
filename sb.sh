@@ -6992,6 +6992,67 @@ DNS_SNI_INST_FILE="$SBFOLDER/dns_sni_instances.conf"
 SS_INST_FILE="$SBFOLDER/ss_instances.conf"
 WG_INST_FILE="$SBFOLDER/wg_instances.conf"
 SOCKS5_INST_FILE="$SBFOLDER/socks5_instances.conf"
+# 存在即表示 cloudflare-mesh 由本脚本安装；内容为本脚本新建的软件源与公钥文件，每行一个路径
+WARP_CLI_MARK="$SBFOLDER/warp_cli_installed"
+
+# 记录即将新建的软件源文件；原本就存在的文件不记录，卸载时也不会删除
+mark_warp_cli_files() {
+  local f
+  touch "$WARP_CLI_MARK"
+  for f in "$@"; do
+    [ -e "$f" ] || echo "$f" >> "$WARP_CLI_MARK"
+  done
+}
+
+remove_warp_cli_files() {
+  local f
+  [ -f "$WARP_CLI_MARK" ] || return
+  while read -r f; do
+    [ -n "$f" ] && rm -f "$f"
+  done < "$WARP_CLI_MARK"
+  rm -f "$WARP_CLI_MARK"
+}
+
+# 停用 WARP-cli；仅当 cloudflare-mesh 由本脚本安装时才注销设备并移除软件包，用户自行安装的保持原样
+uninstall_warp_cli() {
+  command -v warp-cli >/dev/null 2>&1 || return
+  timeout 30 warp-cli --accept-tos disconnect >/dev/null 2>&1
+
+  local pkg_mgr=""
+  if [ -f "$WARP_CLI_MARK" ]; then
+    if dpkg -s cloudflare-mesh >/dev/null 2>&1; then
+      pkg_mgr="apt"
+    elif rpm -q cloudflare-mesh >/dev/null 2>&1; then
+      pkg_mgr="dnf"
+    fi
+  fi
+  if [ -n "$pkg_mgr" ]; then
+    green "正在注销 WARP 设备并卸载 cloudflare-mesh..."
+    timeout 30 warp-cli --accept-tos registration delete >/dev/null 2>&1 || yellow "WARP 设备注销失败，继续卸载。"
+  fi
+
+  if pidof systemd >/dev/null 2>&1; then
+    systemctl stop warp-svc >/dev/null 2>&1
+    systemctl disable warp-svc >/dev/null 2>&1
+  elif command -v rc-service >/dev/null 2>&1; then
+    rc-service warp-svc stop >/dev/null 2>&1
+    rc-update del warp-svc default >/dev/null 2>&1
+  fi
+  [ -z "$pkg_mgr" ] && return
+
+  # 不做 autoremove，避免误删系统中其他无关软件包
+  if [ "$pkg_mgr" = "apt" ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 purge -y cloudflare-mesh >/dev/null
+  else
+    dnf remove -y --noautoremove cloudflare-mesh >/dev/null
+  fi
+  if command -v warp-cli >/dev/null 2>&1; then
+    red "cloudflare-mesh 卸载失败，请手动移除。"
+    return 1
+  fi
+  remove_warp_cli_files
+  rm -rf /var/lib/cloudflare-warp /var/log/cloudflare-warp
+}
 
 init_warp_instances_db() {
   mkdir -p "$SBFOLDER"
@@ -7788,20 +7849,23 @@ inswarpplus() {
         debian:12|debian:13|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04)
           green "正在从 Cloudflare 官方源安装 cloudflare-mesh (WARP-cli 无图形界面版)..."
           local keyring="/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg"
+          local apt_list="/etc/apt/sources.list.d/cloudflare-client.list"
           local apt_opts="-o DPkg::Lock::Timeout=120"
           export DEBIAN_FRONTEND=noninteractive
           if ! command -v gpg >/dev/null 2>&1; then
             apt-get $apt_opts update && apt-get $apt_opts install -y --no-install-recommends gnupg
           fi
+          mark_warp_cli_files "$keyring" "$apt_list"
           if ! curl -fsSL --retry 2 --max-time 30 https://pkg.cloudflareclient.com/pubkey.gpg -o "$SBFOLDER/cf-pubkey.gpg" \
             || ! gpg --yes --dearmor --output "$keyring" "$SBFOLDER/cf-pubkey.gpg"; then
             rm -f "$SBFOLDER/cf-pubkey.gpg"
+            remove_warp_cli_files
             red "获取 Cloudflare 软件源公钥失败！"
             return 1
           fi
           rm -f "$SBFOLDER/cf-pubkey.gpg"
-          chmod 644 "$keyring"
-          echo "deb [signed-by=$keyring] https://pkg.cloudflareclient.com/ $os_code main" > /etc/apt/sources.list.d/cloudflare-client.list
+          echo "deb [signed-by=$keyring] https://pkg.cloudflareclient.com/ $os_code main" > "$apt_list"
+          chmod 644 "$keyring" "$apt_list"
           apt-get $apt_opts update
           apt-get $apt_opts install -y --no-install-recommends cloudflare-mesh
           ;;
@@ -7811,6 +7875,7 @@ inswarpplus() {
             red "获取 Cloudflare 软件源配置失败！"
             return 1
           fi
+          mark_warp_cli_files /etc/yum.repos.d/cloudflare-warp.repo
           install -m 0644 "$SBFOLDER/cf-warp.repo" /etc/yum.repos.d/cloudflare-warp.repo
           rm -f "$SBFOLDER/cf-warp.repo"
           dnf install -y cloudflare-mesh
@@ -7822,6 +7887,7 @@ inswarpplus() {
       esac
 
       if ! command -v warp-cli >/dev/null 2>&1; then
+        remove_warp_cli_files
         red "cloudflare-mesh 安装失败，请查看上方错误信息。"
         return 1
       fi
@@ -9789,16 +9855,7 @@ unins() {
   local vm_listen_port=$(echo "$clean_json" | jq -r ' (.inbounds[] | select(.tag == "vmess-ws-sb") | .listen_port) // empty' 2>/dev/null)
   [ -n "$vm_listen_port" ] && ps -ef | grep "[l]ocalhost:$vm_listen_port" | awk '{print $2}' | xargs kill 2>/dev/null
   ps -ef | grep -E '[s]bwpph|[w]arp-plus|[g]ost|[u]sque|[c]loudflared|[c]addy' | awk '{print $2}' | xargs kill -9 2>/dev/null
-  if command -v warp-cli >/dev/null 2>&1; then
-    warp-cli disconnect >/dev/null 2>&1
-    if pidof systemd >/dev/null 2>&1; then
-      systemctl stop warp-svc >/dev/null 2>&1
-      systemctl disable warp-svc >/dev/null 2>&1
-    elif command -v rc-service >/dev/null 2>&1; then
-      rc-service warp-svc stop >/dev/null 2>&1
-      rc-update del warp-svc default >/dev/null 2>&1
-    fi
-  fi
+  uninstall_warp_cli
   kill -15 $(pgrep -f 'websbox' 2>/dev/null) >/dev/null 2>&1
 
   # Clean up iptables redirect rules for usque-user
