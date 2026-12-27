@@ -1359,6 +1359,14 @@ inssbjsonser() {
         "server": "127.0.0.1",
         "server_port": 40000,
         "version": "5"
+      },
+      {
+        "type": "direct",
+        "tag": "vps-outbound-v4"
+      },
+      {
+        "type": "direct",
+        "tag": "vps-outbound-v6"
       }
     ],
     "route": {
@@ -1381,7 +1389,8 @@ inssbjsonser() {
           "outbound": "direct",
           "network": "udp,tcp"
         }
-      ]
+      ],
+      "default_domain_resolver": "remote-dns"
     }
   }'
 
@@ -1488,7 +1497,16 @@ inssbjsonser() {
     fi
   done
 
+  # 已有配置时 (新增/删除协议) 只替换 inbounds，保留原有的出站、DNS、分流规则、IP 优先级与 WARP 设置
+  if [[ -f "$SBFOLDER/sb.json" && -f "$SBFOLDER/config.json" ]]; then
+    local merged_json=$(jq -n --argjson new "$config_json" --argjson old "$(strip_json_comments "$SBFOLDER/config.json")" '
+      if ($old.outbounds | type) == "array" and ($old.route.rules | type) == "array"
+      then $old + {inbounds: $new.inbounds} else $new end' 2>/dev/null)
+    [[ -n "$merged_json" ]] && config_json="$merged_json"
+  fi
+
   echo "$config_json" > "$SBFOLDER/sb.json"
+  prune_orphaned_rule_sets
   sync_configs_from_sb_json
 }
 
@@ -6905,7 +6923,7 @@ delete_protocol() {
     if [[ "$var_item" == "vl_ws_tls" || "$var_item" == "vl_hu_tls" || "$var_item" == "vl_h2_tls" || \
           "$var_item" == "vm_ws_tls" || "$var_item" == "vm_hu_tls" || "$var_item" == "vm_h2_tls" || \
           "$var_item" == "tr_ws_tls" || "$var_item" == "tr_hu_tls" || "$var_item" == "tr_h2_tls" || \
-          "$var_item" == "tr_tls" || "$var_item" == "hy2" || "$var_item" == "tu" || "$var_item" == "an" ]]; then
+          "$var_item" == "tr_tls" || "$var_item" == "hy2" || "$var_item" == "tu" || "$var_item" == "an" || "$var_item" == "vm_quic" ]]; then
       has_tls_remaining=true
     fi
   done
@@ -6939,8 +6957,9 @@ delete_protocol() {
     readp "是否删除已有的 SSL 证书？[Y/N] (默认不删除):" del_certs
     if [[ "$del_certs" =~ ^[Yy]$ ]]; then
       blue "正在清理 SSL 证书..."
-      rm -rf /var/Sing-Box-DuolaD
-      rm -f "$SBFOLDER/cert.pem" "$SBFOLDER/private.key" "$SBFOLDER/ca.pem"
+      # 只删除证书相关文件，该目录同时存放 sing-box 内核与全部配置，不可整个删除
+      rm -f "$SBFOLDER"/{cert.pem,private.key,ca.pem,cert_type.log,domain.log,proto_certs.log}
+      rm -f "$SBFOLDER"/{self,ip,domain}_{cert.pem,private.key}
       if command -v ~/.acme.sh/acme.sh &>/dev/null; then
         readp "是否同时彻底卸载 acme.sh 证书申请工具？[Y/N] (默认不删除):" del_acme
         if [[ "$del_acme" =~ ^[Yy]$ ]]; then
@@ -7104,19 +7123,11 @@ rebuild_singbox_outbounds() {
     local warp_out_item='{"type":"direct","tag":"warp-out"}'
     tmp_json=$(echo "$tmp_json" | jq --argjson item "$warp_out_item" '.outbounds += [$item]')
   fi
-  if ! echo "$tmp_json" | jq -e '.outbounds[]? | select(.tag == "vps-outbound-v4")' >/dev/null 2>&1; then
-    local v4_out_item='{"type":"direct","tag":"vps-outbound-v4"}'
-    tmp_json=$(echo "$tmp_json" | jq --argjson item "$v4_out_item" '.outbounds += [$item]')
-  fi
-  if ! echo "$tmp_json" | jq -e '.outbounds[]? | select(.tag == "vps-outbound-v6")' >/dev/null 2>&1; then
-    local v6_out_item='{"type":"direct","tag":"vps-outbound-v6"}'
-    tmp_json=$(echo "$tmp_json" | jq --argjson item "$v6_out_item" '.outbounds += [$item]')
-  fi
 
   # 2. 重载 DNS 代理与 SNI 反向代理规则
   if [ -f "$DNS_SNI_INST_FILE" ]; then
     local base_dns_servers=$(echo "$tmp_json" | jq '[.dns.servers[]? | select((.tag | startswith("dns-") | not) and (.tag | startswith("sni-") | not))]' 2>/dev/null)
-    local base_dns_rules=$(echo "$tmp_json" | jq '[.dns.rules[]? | select((.server? | startswith("dns-") | not) and (.server? | startswith("sni-") | not))]' 2>/dev/null)
+    local base_dns_rules=$(echo "$tmp_json" | jq '[.dns.rules[]? | select(.action != "predefined" and ((.server // "") | (startswith("dns-") or startswith("sni-")) | not))]' 2>/dev/null)
     local base_route_rule_sets=$(echo "$tmp_json" | jq '.route.rule_set // []' 2>/dev/null)
 
     local add_dns_servers="[]"
@@ -7126,11 +7137,22 @@ rebuild_singbox_outbounds() {
     while IFS='|' read -r r_mode r_port r_target r_domains r_tag r_status r_rule_type r_geosites; do
       [[ -z "$r_mode" || "$r_status" != "running" ]] && continue
       
+      # DNS 代理：转发到指定 DNS 服务器；SNI 反代：直接应答反代 IP
+      # (hosts 类型 DNS 服务器只支持精确域名，无法覆盖子域名与规则集，故使用 predefined 应答)
+      local dns_action
+      if [[ "$r_mode" == "sni" ]]; then
+        local rr_type="A"
+        [[ "$r_target" == *:* ]] && rr_type="AAAA"
+        dns_action=$(jq -n --arg rr "*. IN $rr_type $r_target" '{action: "predefined", answer: [$rr]}')
+      else
+        dns_action=$(jq -n --arg server "$r_tag" '{server: $server}')
+      fi
+
       local dom_arr=$(echo "$r_domains" | tr ',' '\n' | grep -v '^$' | jq -R . | jq -s .)
 
-      # 1. 处理后缀域名规则 (domain)
+      # 1. 处理后缀域名规则 (domain_suffix)
       if [[ $(echo "$dom_arr" | jq 'length' 2>/dev/null || echo 0) -gt 0 ]]; then
-        local dom_d_rule=$(jq -n --arg server "$r_tag" --argjson dom "$dom_arr" '{domain: $dom, server: $server}')
+        local dom_d_rule=$(jq -n --argjson act "$dns_action" --argjson dom "$dom_arr" '{domain_suffix: $dom} + $act')
         add_dns_rules=$(echo "$add_dns_rules" | jq --argjson item "$dom_d_rule" '. + [$item]')
       fi
 
@@ -7151,7 +7173,7 @@ rebuild_singbox_outbounds() {
             'if any(.[]; .tag == $item.tag) then . else . + [$item] end')
         done < <(echo "$r_geosites" | tr ',' '\n' | tr ' ' '\n')
 
-        local geo_d_rule=$(jq -n --arg server "$r_tag" --argjson rs "$rs_names" '{rule_set: $rs, server: $server}')
+        local geo_d_rule=$(jq -n --argjson act "$dns_action" --argjson rs "$rs_names" '{rule_set: $rs} + $act')
         add_dns_rules=$(echo "$add_dns_rules" | jq --argjson item "$geo_d_rule" '. + [$item]')
       fi
 
@@ -7164,17 +7186,6 @@ rebuild_singbox_outbounds() {
         local d_serv=$(jq -n --arg tag "$r_tag" --arg server "$dns_ip" --argjson port "$dns_p" \
           '{tag: $tag, type: "udp", server: $server, server_port: $port}')
         add_dns_servers=$(echo "$add_dns_servers" | jq --argjson item "$d_serv" '. + [$item]')
-
-      elif [[ "$r_mode" == "sni" ]]; then
-        local predefined_obj="{}"
-        while read -r dom; do
-          [[ -z "$dom" ]] && continue
-          predefined_obj=$(echo "$predefined_obj" | jq --arg d "$dom" --arg ip "$r_target" '. + {($d): $ip}')
-        done < <(echo "$r_domains" | tr ',' '\n' | tr ' ' '\n')
-
-        local s_serv=$(jq -n --arg tag "$r_tag" --argjson pre "$predefined_obj" \
-          '{tag: $tag, type: "hosts", predefined: $pre}')
-        add_dns_servers=$(echo "$add_dns_servers" | jq --argjson item "$s_serv" '. + [$item]')
       fi
     done < "$DNS_SNI_INST_FILE"
 
@@ -7188,437 +7199,134 @@ rebuild_singbox_outbounds() {
   prune_orphaned_rule_sets
 }
 
-# --- Helper: Prune Orphaned Rule Sets and Invalid Empty Rules ---
+# --- Helper: Prune Orphaned Rule Sets / Invalid Rules & Normalize Rule Order ---
+# 规则顺序固定为：sniff -> 全局 resolve -> WARP 通道 resolve -> 分流出站规则 -> 兜底 direct。
+# sing-box 中后执行的 resolve 会覆盖先执行的结果，因此通道 resolve 必须排在全局 resolve 之后。
+# VPS 本地 IPv4/IPv6 通道的 resolve 由出站规则自动生成，并以 "network": ["tcp","udp"] 作标记，
+# 以便与 WARP 通道的 resolve 区分。
 prune_orphaned_rule_sets() {
   [ ! -f "$SBFOLDER/sb.json" ] && return
   jq '
-    ([.outbounds[]?.tag] + [.endpoints[]?.tag] + ["direct", "dns-out", "block", "bypass", "vps-outbound-v4", "vps-outbound-v6"] | map(select(. != null)) | unique) as $valid_outs
-    | ([
-         (.route.rules[]? | select(.rule_set != null) | .rule_set | if type == "array" then .[] elif type == "string" then . else empty end),
-         (.route.rules[]? | select(.geosite != null) | .geosite | if type == "array" then .[] elif type == "string" then . else empty end | if startswith("geosite-") then . else ("geosite-" + .) end),
-         (.dns.rules[]? | select(.rule_set != null) | .rule_set | if type == "array" then .[] elif type == "string" then . else empty end),
-         (.dns.rules[]? | select(.geosite != null) | .geosite | if type == "array" then .[] elif type == "string" then . else empty end | if startswith("geosite-") then . else ("geosite-" + .) end)
-       ] | map(select(. != null and . != "")) | unique) as $active_rs
-    | .route.rule_set = [(.route.rule_set // [])[]? | select(.tag as $t | $active_rs | index($t) != null)]
-    | .route.rules = [(.route.rules[]? | select(
-        .outbound as $ob |
-        (
-          (has("domain_suffix") and .domain_suffix != null and (.domain_suffix | length > 0)) or
-          (has("rule_set") and .rule_set != null and (.rule_set | length > 0)) or
-          (has("geosite") and .geosite != null and (.geosite | length > 0)) or
-          (has("geoip") and .geoip != null and (.geoip | length > 0)) or
-          (has("ip_cidr") and .ip_cidr != null and (.ip_cidr | length > 0)) or
-          (has("domain") and .domain != null and (.domain | length > 0)) or
-          has("port") or has("inbound") or has("clash_mode")
-        ) and
-        ($ob == null or ($valid_outs | index($ob) != null))
-      ))]
+    def match_keys: ["domain_suffix", "rule_set", "geosite", "geoip", "ip_cidr", "domain"];
+    def declared: . as $r | any(match_keys[]; . as $k | $r | has($k));
+    def filled: . as $r | any(match_keys[]; . as $k | $r[$k] != null and ($r[$k] | length) > 0);
+    def is_sniff: .action == "sniff" and (keys - ["action", "sniffer", "timeout"]) == [];
+    def is_global_resolve: .action == "resolve" and (keys - ["action", "strategy", "server", "disable_cache", "rewrite_ttl", "client_subnet"]) == [];
+    def is_vps_resolve: .action == "resolve" and .network == ["tcp", "udp"];
+    def is_channel_resolve: .action == "resolve" and declared and (is_vps_resolve | not);
+    def is_catch_all: .outbound == "direct" and (keys - ["action", "outbound", "network"]) == [];
+    def with_vps_resolve:
+      ({"vps-outbound-v4": "prefer_ipv4", "vps-outbound-v6": "prefer_ipv6"}[.outbound // ""]) as $strat
+      | if $strat != null then
+          (del(.outbound) | .action = "resolve" | .strategy = $strat | .network = ["tcp", "udp"]), .
+        else . end;
+
+    reduce ("vps-outbound-v4", "vps-outbound-v6") as $t (.;
+      if any(.outbounds[]?; .tag == $t) then . else .outbounds += [{"type": "direct", "tag": $t}] end)
+    # 存在多个 DNS 服务器 (如添加了 DNS 代理通道) 时，sing-box 要求显式指定默认解析器，否则无法启动
+    | ([.dns.servers[]?.tag | select(. != null and (startswith("dns-") or startswith("sni-") | not))][0]) as $resolver
+    | (if .route.default_domain_resolver == null and $resolver != null then .route.default_domain_resolver = $resolver else . end)
+    | ([.outbounds[]?.tag] + [.endpoints[]?.tag] | map(select(. != null)) | unique) as $valid_outs
+    | [.route.rules[]?
+        | select(is_vps_resolve | not)
+        | select(.outbound == null or (.outbound as $ob | $valid_outs | index($ob) != null))
+        | select(if declared then filled else (keys - ["action", "outbound"]) != [] or .outbound == null end)
+      ] as $rules
+    | .route.rules = (
+        ([$rules[] | select(is_sniff)] | if length == 0 then [{"action": "sniff"}] else . end)
+        + ([$rules[] | select(is_global_resolve)] | if length == 0 then [{"action": "resolve"}] else . end)
+        + [$rules[] | select(is_channel_resolve)]
+        + [$rules[] | select((is_sniff or is_global_resolve or is_channel_resolve or is_catch_all) | not) | with_vps_resolve]
+        + [$rules[] | select(is_catch_all)]
+      )
+    | ([(.route.rules[]?, .dns.rules[]?)
+         | ((.rule_set // empty) | if type == "array" then .[] else . end),
+           ((.geosite // empty) | if type == "array" then .[] else . end | if startswith("geosite-") then . else "geosite-" + . end)
+       ] | unique) as $active_rs
+    | .route.rule_set = [(.route.rule_set // [])[] | select(.tag as $t | $active_rs | index($t) != null)]
   ' "$SBFOLDER/sb.json" > /tmp/sb.json 2>/dev/null && mv /tmp/sb.json "$SBFOLDER/sb.json"
 }
 
 # --- Domain Splitting & Routing Rules Compiler ---
+# 用法: update_routing_rule <w4|w6|ad4|ad6|出站tag> <domain_suffix|geosite> "<以空格分隔的条目，留空表示清空>"
 update_routing_rule() {
   local route_channel="$1"
-  local rule_type="$2" # "domain_suffix" or "geosite"
+  local rule_type="$2"
   local raw_items="$3"
-  
-  local json_array
-  if [[ -z "$raw_items" || "$raw_items" == "DuolaD" ]]; then
-    json_array='["DuolaD"]'
-  else
-    json_array=$(echo "$raw_items" | jq -R 'split(" ") | map(select(. != "" and . != "0" and . != "DuolaD")) | if length == 0 then ["DuolaD"] else . end')
-  fi
 
-  local target_outbound=""
+  local target_outbound="" warp_strategy=""
   case "$route_channel" in
-    w4) target_outbound="warp-out" ;;
-    w6) target_outbound="warp-out" ;;
-    s4) target_outbound="socks-out" ;;
-    s6) target_outbound="socks-out" ;;
+    w4) target_outbound="warp-out"; warp_strategy="prefer_ipv4" ;;
+    w6) target_outbound="warp-out"; warp_strategy="prefer_ipv6" ;;
     ad4) target_outbound="vps-outbound-v4" ;;
     ad6) target_outbound="vps-outbound-v6" ;;
     *) target_outbound="$route_channel" ;;
   esac
 
-  if [[ "$rule_type" == "domain_suffix" ]]; then
-    if [[ "$json_array" == '["DuolaD"]' ]]; then
-      case "$route_channel" in
-        w4)
-          jq '
-            (.route.rules |= map(
-              if (.action == "resolve" and .strategy == "prefer_ipv4" and .domain_suffix != null) then
-                if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-              else . end
-            )) |
-            (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .domain_suffix != null) | .domain_suffix[]?] | unique) as $merged_arr |
-             if ($merged_arr | length) > 0 then
-               if any(.route.rules[]?; .outbound == "warp-out" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "warp-out" and .domain_suffix != null)).domain_suffix = $merged_arr else .route.rules += [{"outbound": "warp-out", "domain_suffix": $merged_arr}] end
-             else
-               (.route.rules |= map(
-                 if (.outbound == "warp-out" and .domain_suffix != null) then
-                   if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-                 else . end
-               ))
-             end)
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        w6)
-          jq '
-            (.route.rules |= map(
-              if (.action == "resolve" and .strategy == "prefer_ipv6" and .domain_suffix != null) then
-                if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-              else . end
-            )) |
-            (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .domain_suffix != null) | .domain_suffix[]?] | unique) as $merged_arr |
-             if ($merged_arr | length) > 0 then
-               if any(.route.rules[]?; .outbound == "warp-out" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "warp-out" and .domain_suffix != null)).domain_suffix = $merged_arr else .route.rules += [{"outbound": "warp-out", "domain_suffix": $merged_arr}] end
-             else
-               (.route.rules |= map(
-                 if (.outbound == "warp-out" and .domain_suffix != null) then
-                   if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-                 else . end
-               ))
-             end)
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        s4)
-          jq '
-            (.route.rules |= map(
-              if (.action == "resolve" and .strategy == "prefer_ipv4" and .domain_suffix != null) then
-                if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-              else . end
-            )) |
-            (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .domain_suffix != null) | .domain_suffix[]?] | unique) as $merged_arr |
-             if ($merged_arr | length) > 0 then
-               if any(.route.rules[]?; .outbound == "socks-out" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "socks-out" and .domain_suffix != null)).domain_suffix = $merged_arr else .route.rules += [{"outbound": "socks-out", "domain_suffix": $merged_arr}] end
-             else
-               (.route.rules |= map(
-                 if (.outbound == "socks-out" and .domain_suffix != null) then
-                   if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-                 else . end
-               ))
-             end)
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        s6)
-          jq '
-            (.route.rules |= map(
-              if (.action == "resolve" and .strategy == "prefer_ipv6" and .domain_suffix != null) then
-                if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-              else . end
-            )) |
-            (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .domain_suffix != null) | .domain_suffix[]?] | unique) as $merged_arr |
-             if ($merged_arr | length) > 0 then
-               if any(.route.rules[]?; .outbound == "socks-out" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "socks-out" and .domain_suffix != null)).domain_suffix = $merged_arr else .route.rules += [{"outbound": "socks-out", "domain_suffix": $merged_arr}] end
-             else
-               (.route.rules |= map(
-                 if (.outbound == "socks-out" and .domain_suffix != null) then
-                   if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-                 else . end
-               ))
-             end)
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        ad4)
-          jq '
-            .route.rules |= map(
-              if (.outbound == "vps-outbound-v4" and .domain_suffix != null) then
-                if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-              else . end
-            )
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        ad6)
-          jq '
-            .route.rules |= map(
-              if (.outbound == "vps-outbound-v6" and .domain_suffix != null) then
-                if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-              else . end
-            )
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        *)
-          jq --arg ob "$target_outbound" '
-            .route.rules |= map(
-              if (.outbound == $ob and .domain_suffix != null) then
-                if (.rule_set == null and .geosite == null and .domain == null) then empty else del(.domain_suffix) end
-              else . end
-            )
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-      esac
-    else
-      case "$route_channel" in
-        w4)
-          jq --argjson arr "$json_array" \
-             '(if any(.route.rules[]?; .action == "resolve" and .strategy == "prefer_ipv4" and .domain_suffix != null) then (.route.rules[] | select(.action == "resolve" and .strategy == "prefer_ipv4" and .domain_suffix != null)).domain_suffix = $arr else .route.rules = [{"action": "resolve", "strategy": "prefer_ipv4", "domain_suffix": $arr}] + .route.rules end) |
-              (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .domain_suffix != null) | .domain_suffix[]?] | unique) as $merged_arr |
-              if any(.route.rules[]?; .outbound == "warp-out" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "warp-out" and .domain_suffix != null)).domain_suffix = $merged_arr else .route.rules += [{"outbound": "warp-out", "domain_suffix": $merged_arr}] end)' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        w6)
-          jq --argjson arr "$json_array" \
-             '(if any(.route.rules[]?; .action == "resolve" and .strategy == "prefer_ipv6" and .domain_suffix != null) then (.route.rules[] | select(.action == "resolve" and .strategy == "prefer_ipv6" and .domain_suffix != null)).domain_suffix = $arr else .route.rules = [{"action": "resolve", "strategy": "prefer_ipv6", "domain_suffix": $arr}] + .route.rules end) |
-              (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .domain_suffix != null) | .domain_suffix[]?] | unique) as $merged_arr |
-              if any(.route.rules[]?; .outbound == "warp-out" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "warp-out" and .domain_suffix != null)).domain_suffix = $merged_arr else .route.rules += [{"outbound": "warp-out", "domain_suffix": $merged_arr}] end)' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        s4)
-          jq --argjson arr "$json_array" \
-             '(if any(.route.rules[]?; .action == "resolve" and .strategy == "prefer_ipv4" and .domain_suffix != null) then (.route.rules[] | select(.action == "resolve" and .strategy == "prefer_ipv4" and .domain_suffix != null)).domain_suffix = $arr else .route.rules = [{"action": "resolve", "strategy": "prefer_ipv4", "domain_suffix": $arr}] + .route.rules end) |
-              (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .domain_suffix != null) | .domain_suffix[]?] | unique) as $merged_arr |
-              if any(.route.rules[]?; .outbound == "socks-out" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "socks-out" and .domain_suffix != null)).domain_suffix = $merged_arr else .route.rules += [{"outbound": "socks-out", "domain_suffix": $merged_arr}] end)' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        s6)
-          jq --argjson arr "$json_array" \
-             '(if any(.route.rules[]?; .action == "resolve" and .strategy == "prefer_ipv6" and .domain_suffix != null) then (.route.rules[] | select(.action == "resolve" and .strategy == "prefer_ipv6" and .domain_suffix != null)).domain_suffix = $arr else .route.rules = [{"action": "resolve", "strategy": "prefer_ipv6", "domain_suffix": $arr}] + .route.rules end) |
-              (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .domain_suffix != null) | .domain_suffix[]?] | unique) as $merged_arr |
-              if any(.route.rules[]?; .outbound == "socks-out" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "socks-out" and .domain_suffix != null)).domain_suffix = $merged_arr else .route.rules += [{"outbound": "socks-out", "domain_suffix": $merged_arr}] end)' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        ad4)
-          jq --argjson arr "$json_array" \
-             'if any(.route.rules[]?; .outbound == "vps-outbound-v4" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "vps-outbound-v4" and .domain_suffix != null)).domain_suffix = $arr else .route.rules += [{"outbound": "vps-outbound-v4", "domain_suffix": $arr}] end' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        ad6)
-          jq --argjson arr "$json_array" \
-             'if any(.route.rules[]?; .outbound == "vps-outbound-v6" and .domain_suffix != null) then (.route.rules[] | select(.outbound == "vps-outbound-v6" and .domain_suffix != null)).domain_suffix = $arr else .route.rules += [{"outbound": "vps-outbound-v6", "domain_suffix": $arr}] end' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        *)
-          jq --argjson arr "$json_array" --arg ob "$target_outbound" \
-             'if any(.route.rules[]?; .outbound == $ob and .domain_suffix != null) then (.route.rules[] | select(.outbound == $ob and .domain_suffix != null)).domain_suffix = $arr else .route.rules += [{"domain_suffix": $arr, "outbound": $ob}] end' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-      esac
-    fi
-  elif [[ "$rule_type" == "geosite" ]]; then
-    if [[ "$json_array" == '["DuolaD"]' ]]; then
-      case "$route_channel" in
-        w4)
-          jq '
-            (.route.rules |= map(
-              if (.action == "resolve" and .strategy == "prefer_ipv4" and (.rule_set != null or .geosite != null)) then
-                if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-              else . end
-            )) |
-            ((([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .rule_set != null) | .rule_set[]?] | unique)) as $merged_geo |
-             if ($merged_geo | length) > 0 then
-               if any(.route.rules[]?; .outbound == "warp-out" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "warp-out" and (.rule_set != null or .geosite != null))).rule_set = $merged_geo else .route.rules += [{"outbound": "warp-out", "rule_set": $merged_geo}] end
-             else
-               (.route.rules |= map(
-                 if (.outbound == "warp-out" and (.rule_set != null or .geosite != null)) then
-                   if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-                 else . end
-               ))
-             end)
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        w6)
-          jq '
-            (.route.rules |= map(
-              if (.action == "resolve" and .strategy == "prefer_ipv6" and (.rule_set != null or .geosite != null)) then
-                if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-              else . end
-            )) |
-            ((([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .rule_set != null) | .rule_set[]?] | unique)) as $merged_geo |
-             if ($merged_geo | length) > 0 then
-               if any(.route.rules[]?; .outbound == "warp-out" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "warp-out" and (.rule_set != null or .geosite != null))).rule_set = $merged_geo else .route.rules += [{"outbound": "warp-out", "rule_set": $merged_geo}] end
-             else
-               (.route.rules |= map(
-                 if (.outbound == "warp-out" and (.rule_set != null or .geosite != null)) then
-                   if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-                 else . end
-               ))
-             end)
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        s4)
-          jq '
-            (.route.rules |= map(
-              if (.action == "resolve" and .strategy == "prefer_ipv4" and (.rule_set != null or .geosite != null)) then
-                if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-              else . end
-            )) |
-            ((([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .rule_set != null) | .rule_set[]?] | unique)) as $merged_geo |
-             if ($merged_geo | length) > 0 then
-               if any(.route.rules[]?; .outbound == "socks-out" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "socks-out" and (.rule_set != null or .geosite != null))).rule_set = $merged_geo else .route.rules += [{"outbound": "socks-out", "rule_set": $merged_geo}] end
-             else
-               (.route.rules |= map(
-                 if (.outbound == "socks-out" and (.rule_set != null or .geosite != null)) then
-                   if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-                 else . end
-               ))
-             end)
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        s6)
-          jq '
-            (.route.rules |= map(
-              if (.action == "resolve" and .strategy == "prefer_ipv6" and (.rule_set != null or .geosite != null)) then
-                if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-              else . end
-            )) |
-            ((([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .rule_set != null) | .rule_set[]?] | unique)) as $merged_geo |
-             if ($merged_geo | length) > 0 then
-               if any(.route.rules[]?; .outbound == "socks-out" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "socks-out" and (.rule_set != null or .geosite != null))).rule_set = $merged_geo else .route.rules += [{"outbound": "socks-out", "rule_set": $merged_geo}] end
-             else
-               (.route.rules |= map(
-                 if (.outbound == "socks-out" and (.rule_set != null or .geosite != null)) then
-                   if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-                 else . end
-               ))
-             end)
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        ad4)
-          jq '
-            .route.rules |= map(
-              if (.outbound == "vps-outbound-v4" and (.rule_set != null or .geosite != null)) then
-                if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-              else . end
-            )
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        ad6)
-          jq '
-            .route.rules |= map(
-              if (.outbound == "vps-outbound-v6" and (.rule_set != null or .geosite != null)) then
-                if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-              else . end
-            )
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        *)
-          jq --arg ob "$target_outbound" '
-            .route.rules |= map(
-              if (.outbound == $ob and (.rule_set != null or .geosite != null)) then
-                if (.domain_suffix == null and .domain == null) then empty else del(.rule_set, .geosite) end
-              else . end
-            )
-          ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-      esac
-    else
-      jq --argjson arr "$json_array" '
-        ($arr | map(gsub("^geosite-";"") | gsub("\\.srs$";""))) as $clean_arr |
-        ($clean_arr | map({
-          "tag": ("geosite-" + .),
-          "type": "remote",
-          "format": "binary",
-          "url": ("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/" + . + ".srs"),
-          "download_detour": "direct"
-        })) as $new_rulesets |
-        .route.rule_set = (((.route.rule_set // []) + $new_rulesets) | unique_by(.tag))
-      ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
+  local match_key="domain_suffix"
+  [[ "$rule_type" == "geosite" ]] && match_key="rule_set"
 
-      local tags_array=$(echo "$json_array" | jq -c '[ .[] | gsub("^geosite-";"") | gsub("\\.srs$";"") | "geosite-" + . ]')
-      case "$route_channel" in
-        w4)
-          jq --argjson tags "$tags_array" \
-             '(if any(.route.rules[]?; .action == "resolve" and .strategy == "prefer_ipv4" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.action == "resolve" and .strategy == "prefer_ipv4" and (.rule_set != null or .geosite != null))).rule_set = $tags else .route.rules = [{"action": "resolve", "strategy": "prefer_ipv4", "rule_set": $tags}] + .route.rules end) |
-              (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .rule_set != null) | .rule_set[]?] | unique) as $merged_geo |
-               if any(.route.rules[]?; .outbound == "warp-out" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "warp-out" and (.rule_set != null or .geosite != null))).rule_set = $merged_geo else .route.rules += [{"outbound": "warp-out", "rule_set": $merged_geo}] end)' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        w6)
-          jq --argjson tags "$tags_array" \
-             '(if any(.route.rules[]?; .action == "resolve" and .strategy == "prefer_ipv6" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.action == "resolve" and .strategy == "prefer_ipv6" and (.rule_set != null or .geosite != null))).rule_set = $tags else .route.rules = [{"action": "resolve", "strategy": "prefer_ipv6", "rule_set": $tags}] + .route.rules end) |
-              (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .rule_set != null) | .rule_set[]?] | unique) as $merged_geo |
-               if any(.route.rules[]?; .outbound == "warp-out" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "warp-out" and (.rule_set != null or .geosite != null))).rule_set = $merged_geo else .route.rules += [{"outbound": "warp-out", "rule_set": $merged_geo}] end)' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        s4)
-          jq --argjson tags "$tags_array" \
-             '(if any(.route.rules[]?; .action == "resolve" and .strategy == "prefer_ipv4" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.action == "resolve" and .strategy == "prefer_ipv4" and (.rule_set != null or .geosite != null))).rule_set = $tags else .route.rules = [{"action": "resolve", "strategy": "prefer_ipv4", "rule_set": $tags}] + .route.rules end) |
-              (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .rule_set != null) | .rule_set[]?] | unique) as $merged_geo |
-               if any(.route.rules[]?; .outbound == "socks-out" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "socks-out" and (.rule_set != null or .geosite != null))).rule_set = $merged_geo else .route.rules += [{"outbound": "socks-out", "rule_set": $merged_geo}] end)' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        s6)
-          jq --argjson tags "$tags_array" \
-             '(if any(.route.rules[]?; .action == "resolve" and .strategy == "prefer_ipv6" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.action == "resolve" and .strategy == "prefer_ipv6" and (.rule_set != null or .geosite != null))).rule_set = $tags else .route.rules = [{"action": "resolve", "strategy": "prefer_ipv6", "rule_set": $tags}] + .route.rules end) |
-              (([.route.rules[]? | select(.action == "resolve" and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6") and .rule_set != null) | .rule_set[]?] | unique) as $merged_geo |
-               if any(.route.rules[]?; .outbound == "socks-out" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "socks-out" and (.rule_set != null or .geosite != null))).rule_set = $merged_geo else .route.rules += [{"outbound": "socks-out", "rule_set": $merged_geo}] end)' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        ad4)
-          jq --argjson tags "$tags_array" \
-             'if any(.route.rules[]?; .outbound == "vps-outbound-v4" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "vps-outbound-v4" and (.rule_set != null or .geosite != null))).rule_set = $tags else .route.rules += [{"outbound": "vps-outbound-v4", "rule_set": $tags}] end' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        ad6)
-          jq --argjson tags "$tags_array" \
-             'if any(.route.rules[]?; .outbound == "vps-outbound-v6" and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == "vps-outbound-v6" and (.rule_set != null or .geosite != null))).rule_set = $tags else .route.rules += [{"outbound": "vps-outbound-v6", "rule_set": $tags}] end' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-        *)
-          jq --argjson tags "$tags_array" --arg ob "$target_outbound" \
-             'if any(.route.rules[]?; .outbound == $ob and (.rule_set != null or .geosite != null)) then (.route.rules[] | select(.outbound == $ob and (.rule_set != null or .geosite != null))).rule_set = $tags else .route.rules += [{"outbound": $ob, "rule_set": $tags}] end' \
-             "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
-          ;;
-      esac
-    fi
-  fi
+  local items
+  items=$(jq -cn --arg raw "$raw_items" --arg key "$match_key" '
+    $raw | split(" ") | map(select(. != "" and . != "0" and . != "DuolaD"))
+    | if $key == "rule_set" then map("geosite-" + (sub("^geosite-"; "") | sub("\\.srs$"; ""))) else . end')
+
+  jq --argjson items "$items" --arg key "$match_key" --arg ob "$target_outbound" --arg strat "$warp_strategy" '
+    def has_key: .[$key] != null or ($key == "rule_set" and .geosite != null);
+    def is_warp_resolve: .action == "resolve" and .network == null and (.strategy == "prefer_ipv4" or .strategy == "prefer_ipv6");
+    def drop_key:
+      del(.[$key]) | (if $key == "rule_set" then del(.geosite) else . end)
+      | if .domain_suffix == null and .rule_set == null and .geosite == null and .domain == null then empty else . end;
+    # 覆盖命中 sel 的规则；没有则追加 $new；$vals 为空则清除
+    def set_items(sel; $vals; $new):
+      if ($vals | length) == 0 then map(if sel and has_key then drop_key else . end)
+      elif any(.[]; sel and has_key) then map(if sel and has_key then .[$key] = $vals else . end)
+      else . + [$new + {($key): $vals}] end;
+
+    (if $key == "rule_set" then
+       .route.rule_set = (((.route.rule_set // []) + ($items | map({
+         "tag": .,
+         "type": "remote",
+         "format": "binary",
+         "url": ("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/" + sub("^geosite-"; "") + ".srs"),
+         "download_detour": "direct"
+       }))) | unique_by(.tag))
+     else . end)
+    | .route.rules = ((.route.rules // [])
+        | if $strat != "" then
+            set_items(is_warp_resolve and .strategy == $strat; $items; {"action": "resolve", "strategy": $strat})
+            | ([.[] | select(is_warp_resolve) | (.[$key] // [])[]] | unique) as $merged
+            | set_items(.outbound == $ob; $merged; {"outbound": $ob})
+          else
+            set_items(.outbound == $ob; $items; {"outbound": $ob})
+          end)
+  ' "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
   prune_orphaned_rule_sets
 }
 
 sbymfl() {
-  sbport=$(cat "$SBFOLDER/warp-plus.log" "$SBFOLDER/sbwpph.log" 2>/dev/null | head -n 1 | awk '{print $3}' | awk -F":" '{print $NF}') 
-  sbport=${sbport:-'40000'}
-  local resv1=""
-  local resv2=""
-  local port_listening=false
-  if command -v ss >/dev/null 2>&1; then
-    if ss -tln | grep -q ":$sbport "; then
-      port_listening=true
-    fi
-  elif command -v netstat >/dev/null 2>&1; then
-    if netstat -tln | grep -q ":$sbport "; then
-      port_listening=true
-    fi
-  fi
-  if $port_listening; then
-    resv1=$(curl -sm2 --socks5 localhost:$sbport icanhazip.com)
-    resv2=$(curl -sm2 -x socks5h://localhost:$sbport icanhazip.com)
-  fi
-  if [[ -z $resv1 && -z $resv2 ]]; then
-    warp_s4_ip='Socks5-IPV4未启动，黑名单模式'
-    warp_s6_ip='Socks5-IPV6未启动，黑名单模式'
-  else
-    warp_s4_ip='Socks5-IPV4可用'
-    warp_s6_ip='Socks5-IPV6自测'
-  fi
   v4v6
   if [[ -z $v4 ]]; then
-    vps_ipv4='无本地IPV4，黑名单模式'      
+    vps_ipv4='无本地IPV4，自动回退IPV6'      
     vps_ipv6="当前IP：$v6"
   elif [[ -n $v4 && -n $v6 ]]; then
     vps_ipv4="当前IP：$v4"    
     vps_ipv6="当前IP：$v6"
   else
     vps_ipv4="当前IP：$v4"    
-    vps_ipv6='无本地IPV6，黑名单模式'
+    vps_ipv6='无本地IPV6，自动回退IPV4'
   fi
-  unset swg4 swd4 swd6 swg6 ssd4 ssg4 ssd6 ssg6 sad4 sag4 sad6 sag6
+  unset swg4 swd4 swd6 swg6 sad4 sag4 sad6 sag6
   
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
   extract_dom_jq='[ (.domain_suffix // [])[]? | select(. != "DuolaD") ]'
   extract_geo_jq='[ (.geosite // [])[]?, ((.rule_set // [])[]? | select(type=="string" and startswith("geosite-")) | sub("^geosite-";"")) ] | map(select(. != "DuolaD"))'
   
-  wd4=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv4\")), (.route.rules[]? | select(.strategy == \"prefer_ipv4\")) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
-  args_wg4=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv4\")), (.route.rules[]? | select(.strategy == \"prefer_ipv4\")) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+  wd4=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv4\")), (.route.rules[]? | select(.strategy == \"prefer_ipv4\" and .network == null)) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+  args_wg4=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv4\")), (.route.rules[]? | select(.strategy == \"prefer_ipv4\" and .network == null)) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
   
-  wd6=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv6\")), (.route.rules[]? | select(.strategy == \"prefer_ipv6\")) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
-  args_wg6=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv6\")), (.route.rules[]? | select(.strategy == \"prefer_ipv6\")) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
-  
-  sd4=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv4\")), (.route.rules[]? | select(.outbound == \"socks-out\" and .strategy == \"prefer_ipv4\")) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
-  sg4=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv4\")), (.route.rules[]? | select(.outbound == \"socks-out\" and .strategy == \"prefer_ipv4\")) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
-  
-  sd6=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv6\")), (.route.rules[]? | select(.outbound == \"socks-out\" and .strategy == \"prefer_ipv6\")) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
-  sg6=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv6\")), (.route.rules[]? | select(.outbound == \"socks-out\" and .strategy == \"prefer_ipv6\")) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+  wd6=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv6\")), (.route.rules[]? | select(.strategy == \"prefer_ipv6\" and .network == null)) | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
+  args_wg6=$(echo "$clean_json" | jq -r "[ (.dns.rules[]? | select(.strategy == \"prefer_ipv6\")), (.route.rules[]? | select(.strategy == \"prefer_ipv6\" and .network == null)) | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
   
   ad4=$(echo "$clean_json" | jq -r "[ .route.rules[] | select(.outbound == \"vps-outbound-v4\") | $extract_dom_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
   ag4=$(echo "$clean_json" | jq -r "[ .route.rules[] | select(.outbound == \"vps-outbound-v4\") | $extract_geo_jq ] | flatten | unique | join(\" \")" 2>/dev/null)
@@ -7642,24 +7350,6 @@ sbymfl() {
     [[ -n "$wd6" ]] && swd6="$wd6 "
     [[ -n "$args_wg6" ]] && swg6=$args_wg6
     wfl6="${yellow}【warp出站IPV6自测】已分流：$swd6$swg6${plain} "
-  fi
-  
-  if [[ -z "$sd4" && -z "$sg4" ]]; then
-    sfl4="${yellow}【$warp_s4_ip】未分流${plain}"
-  else
-    ssd4=""; ssg4=""
-    [[ -n "$sd4" ]] && ssd4="$sd4 "
-    [[ -n "$sg4" ]] && ssg4=$sg4
-    sfl4="${yellow}【$warp_s4_ip】已分流：$ssd4$ssg4${plain} "
-  fi
-  
-  if [[ -z "$sd6" && -z "$sg6" ]]; then
-    sfl6="${yellow}【$warp_s6_ip】未分流${plain}"
-  else
-    ssd6=""; ssg6=""
-    [[ -n "$sd6" ]] && ssd6="$sd6 "
-    [[ -n "$sg6" ]] && ssg6=$sg6
-    sfl6="${yellow}【$warp_s6_ip】已分流：$ssd6$ssg6${plain} "
   fi
   
   if [[ -z "$ad4" && -z "$ag4" ]]; then
@@ -7695,7 +7385,7 @@ changefl() {
   yellow "一、后缀域名方式只能填域名 (例：谷歌网站填写：google.com googleapis.com)"
   yellow "二、规则集/rule-set方式须填写规则集/rule-set规则名 (例：奈飞填写netflix ；迪士尼填写disney ；ChatGPT填写openai ；全局且绕过中国填写geolocation-!cn)"
   yellow "三、同一个完整域名或者规则集/rule-set切勿重复分流"
-  yellow "四、如分流通道中有个别通道无网络，所填分流为黑名单模式，即屏蔽该网站访问"
+  yellow "四、如代理分流通道无网络，所填分流为黑名单模式，即屏蔽该网站访问 (VPS本地通道会自动回退到可用的IP协议)"
   changef
 }
 
@@ -11094,7 +10784,7 @@ sb() {
   white "--------------------------------------------------------------------------------"
   green " 3. 变更高级配置【协议/证书/Argo/IP优先/WARP/CDN】" 
   green " 4. 更改主端口/添加多端口跳跃复用" 
-  green " 5. 三通道域名分流"
+  green " 5. 域名分流设置"
   green " 6. 关闭/重启 Sing-box"   
   green " 7. 更新 Sing-box 脚本"
   green " 8. 更新/切换/指定 Sing-box 内核版本"
