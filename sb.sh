@@ -7763,6 +7763,138 @@ inswarpplus() {
     fi
   }
 
+  # --- WARP-cli (Cloudflare 官方客户端) ---
+  # 所有调用都带 --accept-tos 与超时，避免停在条款确认或因服务无响应而卡住
+  warp_cli() { timeout 30 warp-cli --accept-tos "$@" 2>&1; }
+
+  # 从 Cloudflare 官方源安装 cloudflare-mesh：与 cloudflare-warp 的守护进程和 warp-cli 相同，但不含图形界面依赖。
+  # 两个包互相冲突，因此已有 warp-cli 时直接沿用，不更换软件包。
+  ensure_warp_cli() {
+    if ! command -v warp-cli >/dev/null 2>&1; then
+      local os_id=$(. /etc/os-release 2>/dev/null; echo "$ID")
+      local os_ver=$(. /etc/os-release 2>/dev/null; echo "$VERSION_ID")
+      local os_code=$(. /etc/os-release 2>/dev/null; echo "$VERSION_CODENAME")
+
+      case $(uname -m) in
+        x86_64|aarch64) ;;
+        *) red "WARP-cli 仅支持 amd64 / arm64 架构，请改用 Usque 方案。"; return 1 ;;
+      esac
+      if [ ! -d /run/systemd/system ]; then
+        red "WARP-cli 需要 systemd，当前系统不支持，请改用 Usque 方案。"
+        return 1
+      fi
+
+      case "$os_id:$os_ver" in
+        debian:12|debian:13|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04)
+          green "正在从 Cloudflare 官方源安装 cloudflare-mesh (WARP-cli 无图形界面版)..."
+          local keyring="/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg"
+          local apt_opts="-o DPkg::Lock::Timeout=120"
+          export DEBIAN_FRONTEND=noninteractive
+          if ! command -v gpg >/dev/null 2>&1; then
+            apt-get $apt_opts update && apt-get $apt_opts install -y --no-install-recommends gnupg
+          fi
+          if ! curl -fsSL --retry 2 --max-time 30 https://pkg.cloudflareclient.com/pubkey.gpg -o "$SBFOLDER/cf-pubkey.gpg" \
+            || ! gpg --yes --dearmor --output "$keyring" "$SBFOLDER/cf-pubkey.gpg"; then
+            rm -f "$SBFOLDER/cf-pubkey.gpg"
+            red "获取 Cloudflare 软件源公钥失败！"
+            return 1
+          fi
+          rm -f "$SBFOLDER/cf-pubkey.gpg"
+          chmod 644 "$keyring"
+          echo "deb [signed-by=$keyring] https://pkg.cloudflareclient.com/ $os_code main" > /etc/apt/sources.list.d/cloudflare-client.list
+          apt-get $apt_opts update
+          apt-get $apt_opts install -y --no-install-recommends cloudflare-mesh
+          ;;
+        rhel:9|rhel:9.*|rhel:10|rhel:10.*|fedora:43|fedora:44)
+          green "正在从 Cloudflare 官方源安装 cloudflare-mesh (WARP-cli 无图形界面版)..."
+          if ! curl -fsSL --retry 2 --max-time 30 https://pkg.cloudflareclient.com/cloudflare-warp-ascii.repo -o "$SBFOLDER/cf-warp.repo"; then
+            red "获取 Cloudflare 软件源配置失败！"
+            return 1
+          fi
+          install -m 0644 "$SBFOLDER/cf-warp.repo" /etc/yum.repos.d/cloudflare-warp.repo
+          rm -f "$SBFOLDER/cf-warp.repo"
+          dnf install -y cloudflare-mesh
+          ;;
+        *)
+          red "Cloudflare 官方源不支持当前系统 (${os_id:-未知} ${os_ver})，请改用 Usque 方案。"
+          return 1
+          ;;
+      esac
+
+      if ! command -v warp-cli >/dev/null 2>&1; then
+        red "cloudflare-mesh 安装失败，请查看上方错误信息。"
+        return 1
+      fi
+    fi
+
+    systemctl enable --now warp-svc >/dev/null 2>&1
+    local i
+    for ((i = 0; i < 30; i++)); do
+      [ -S /run/cloudflare-warp/warp_service ] && return 0
+      sleep 1
+    done
+    red "warp-svc 服务启动超时！最近日志："
+    journalctl -u warp-svc -n 10 --no-pager 2>/dev/null
+    return 1
+  }
+
+  # 必须确认已处于 proxy 模式才能连接：默认的 warp 模式会接管整机流量，可能导致 SSH 断线
+  start_warp_cli_proxy() {
+    local port="$1"
+    local out i
+    ensure_warp_cli || return 1
+
+    if warp_cli status | grep -q "Connected"; then
+      yellow "检测到 WARP-cli 已在连接中，继续将断开现有连接并改为 Socks5 代理模式。"
+      local confirm_switch=""
+      readp "是否继续？[y/N] (默认否):" confirm_switch
+      [[ ! "$confirm_switch" =~ ^[Yy]$ ]] && red "已取消。" && return 1
+      warp_cli disconnect >/dev/null
+    fi
+
+    if ! warp_cli registration show >/dev/null; then
+      green "正在注册 WARP 账户..."
+      for ((i = 1; i <= 5; i++)); do
+        out=$(warp_cli registration new) && break
+        sleep 3
+      done
+      if ! warp_cli registration show >/dev/null; then
+        red "WARP 账户注册失败：$out"
+        return 1
+      fi
+    fi
+
+    if ! out=$(warp_cli mode proxy) || ! out=$(warp_cli proxy port "$port"); then
+      red "WARP-cli 代理模式设置失败：$out"
+      return 1
+    fi
+    if ! warp_cli settings | grep -q "WarpProxy on port $port"; then
+      red "WARP-cli 未能切换到代理模式，为避免接管整机流量，未建立连接。"
+      return 1
+    fi
+
+    if ! out=$(warp_cli connect); then
+      red "WARP-cli 连接失败：$out"
+      stop_warp_cli_proxy
+      return 1
+    fi
+    for ((i = 0; i < 30; i++)); do
+      out=$(warp_cli status)
+      if grep -q "Connected" <<< "$out" && ss -tnlp 2>/dev/null | grep -w "127.0.0.1:$port" | grep -q "warp-svc"; then
+        return 0
+      fi
+      sleep 1
+    done
+    red "WARP-cli 连接超时：$out"
+    stop_warp_cli_proxy
+    return 1
+  }
+
+  # 只断开连接，保留软件包与注册信息，便于再次添加
+  stop_warp_cli_proxy() {
+    command -v warp-cli >/dev/null 2>&1 && warp_cli disconnect >/dev/null
+  }
+
   ensure_warp_plus() {
     if [ ! -f "$SBFOLDER/warp-plus" ]; then
       green "正在下载 vwarp (warp-plus) 二进制文件..."
@@ -8136,7 +8268,14 @@ parse_socks5_link() {
 
   clean_instance_processes() {
     local port="$1"
+    local type="$2"
     local inst_dir="$SBFOLDER/warp_inst_${port}"
+
+    # warp-svc 由 systemd 管理，强制结束后会被拉起并自动重连，只能通过 warp-cli 断开
+    if [[ "$type" == "warp-cli" ]]; then
+      stop_warp_cli_proxy
+      return
+    fi
     
     if [ -d "$inst_dir" ]; then
       if [ -s "$inst_dir/pids.conf" ]; then
@@ -8180,11 +8319,19 @@ parse_socks5_link() {
       echo
       blue "请选择本地 WARP 代理方案："
       green "1. Usque (开源轻量客户端，默认，支持 MASQUE 协议)"
-      green "2. WARP-cli (官方客户端)"
+      green "2. WARP-cli (官方客户端，未安装时自动安装；仅支持一个实例，建议内存 1GB 以上)"
       readp "请选择【1-2】 (默认 1):" warp_choice
       warp_choice=${warp_choice:-1}
       inst_type="usque"
-      [[ "$warp_choice" == "2" ]] && inst_type="warp-cli"
+      if [[ "$warp_choice" == "2" ]]; then
+        inst_type="warp-cli"
+        # WARP-cli 全局只有一个代理端口，无法同时运行多个实例
+        if grep -q '^[^|]*|warp-cli|' "$WARP_INST_FILE" 2>/dev/null; then
+          red "已存在 WARP-cli 实例，WARP-cli 仅支持一个实例。如需多个 WARP 出栈，请使用 Usque 方案。"
+          sleep 2
+          return
+        fi
+      fi
 
     elif [ "$sub_mode" = "2" ]; then
       echo
@@ -8493,13 +8640,10 @@ parse_socks5_link() {
         echo $! >> "$warp_dir/pids.conf"
         ;;
       warp-cli)
-        if ! command -v warp-cli >/dev/null 2>&1; then
-          red "当前未安装 WARP-cli，请先手动安装 warp-cli 后重试！"
+        if ! start_warp_cli_proxy "$inst_port"; then
+          sleep 2
           return 1
         fi
-        warp-cli mode proxy >/dev/null 2>&1
-        warp-cli proxy port "$inst_port" >/dev/null 2>&1
-        warp-cli connect >/dev/null 2>&1
         ;;
       psiphon)
         ensure_warp_plus
@@ -8538,9 +8682,11 @@ parse_socks5_link() {
     green "正在检测实例 IP 连通性，请稍等 15 秒..."
     sleep 15
     local check_ip=$(curl -sm10 --socks5 "127.0.0.1:$inst_port" ifconfig.me 2>/dev/null || curl -sm10 -x socks5h://127.0.0.1:$inst_port ifconfig.me 2>/dev/null)
+    # 域名解析异常 (如上级网络使用 fake-ip) 不代表隧道不通，改用 IP 直接访问再确认一次
+    [[ -z "$check_ip" ]] && check_ip=$(curl -sm10 -x "socks5://127.0.0.1:$inst_port" https://1.1.1.1/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')
     if [[ -z "$check_ip" ]]; then
       red "错误：实例启动超时或 IP 获取失败！已被直接清理，不保存该出站记录。"
-      clean_instance_processes "$inst_port"
+      clean_instance_processes "$inst_port" "$inst_type"
       rm -f "$SBFOLDER/usque_${inst_port}.json"
       rm -rf "$SBFOLDER/warp_inst_${inst_port}"
       if ! systemctl is-active --quiet sing-box 2>/dev/null; then
@@ -8617,10 +8763,11 @@ parse_socks5_link() {
     if [ "$del_idx" -le "$total_socks" ]; then
       local target_line=$(sed -n "${del_idx}p" "$WARP_INST_FILE")
       local del_port=$(echo "$target_line" | cut -d'|' -f1)
+      local del_type=$(echo "$target_line" | cut -d'|' -f2)
       local del_tag=$(echo "$target_line" | cut -d'|' -f4)
 
       green "正在停止端口 $del_port (Tag: $del_tag) 上的代理进程..."
-      clean_instance_processes "$del_port"
+      clean_instance_processes "$del_port" "$del_type"
       sed -i "${del_idx}d" "$WARP_INST_FILE"
       rm -f "$SBFOLDER/usque_${del_port}.json"
       rm -rf "$SBFOLDER/warp_inst_${del_port}"
@@ -9395,6 +9542,7 @@ EOF
           sleep 1
           continue
         fi
+        grep -q '^[^|]*|warp-cli|' "$WARP_INST_FILE" 2>/dev/null && stop_warp_cli_proxy
         sed -i 'd' "$WARP_INST_FILE"
         sed -i 'd' "$DNS_SNI_INST_FILE"
         sed -i 'd' "$SS_INST_FILE"
@@ -10110,7 +10258,7 @@ showprotocol() {
   if [[ "$SHOW_OUTBOUND_INFO" == "1" ]]; then
     # Check if warp-cli is connected
     warp_cli_connected=0
-    if command -v warp-cli >/dev/null 2>&1 && warp-cli status 2>/dev/null | grep -qi "connected"; then
+    if command -v warp-cli >/dev/null 2>&1 && timeout 10 warp-cli --accept-tos status 2>/dev/null | grep -q "Connected"; then
       warp_cli_connected=1
     fi
 
