@@ -7054,6 +7054,171 @@ uninstall_warp_cli() {
   rm -rf /var/lib/cloudflare-warp /var/log/cloudflare-warp
 }
 
+# --- 本地代理实例的守护服务 (Usque / Psiphon / Psiphon + WARP) ---
+# 每个实例对应一个 sb-proxy-<端口> 服务：崩溃自动重启、开机自启，日志由系统记录
+proxy_service_exists() {
+  [ -f "/etc/systemd/system/sb-proxy-$1.service" ] || [ -f "/etc/init.d/sb-proxy-$1" ]
+}
+
+# 用法: install_proxy_service <端口> <usque|psiphon|chain> <国家代码>
+# chain 类型需先写好 ports.conf (vwarp 端口 与 gost 端口)
+install_proxy_service() {
+  local port="$1" type="$2" country="$3"
+  local dir="$SBFOLDER/warp_inst_${port}"
+  local usque_cmd="/usr/local/bin/usque socks -c $SBFOLDER/usque_${port}.json -b 127.0.0.1 -p $port"
+  local vwarp_opts="--cfon --country $country \$ip_flag --endpoint 162.159.192.1:2408 --cache-dir $dir"
+  mkdir -p "$dir"
+  rm -f "$dir/pids.conf"
+
+  {
+    echo '#!/bin/bash'
+    echo '# 由 Sing-Box 脚本自动生成，请勿手动修改'
+    echo "cd $dir || exit 1"
+    echo 'ip_flag=-4; ip -4 route show default 2>/dev/null | grep -q . || ip_flag=-6'
+    case "$type" in
+      usque) echo "exec $usque_cmd" ;;
+      psiphon) echo "exec $SBFOLDER/warp-plus -b 127.0.0.1:$port $vwarp_opts" ;;
+      chain)
+        local vwarp_p gost_p
+        read -r vwarp_p gost_p < "$dir/ports.conf"
+        local gost_listen="-L tcp://127.0.0.1:$gost_p/162.159.198.2:443"
+        [ -e /proc/net/if_inet6 ] && gost_listen+=" -L tcp://[::1]:$gost_p/162.159.198.2:443"
+        # 三个进程任意一个退出，就整组退出并由服务管理器重新拉起
+        cat <<EOF
+trap 'kill \$(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
+$SBFOLDER/warp-plus -b 127.0.0.1:$vwarp_p $vwarp_opts &
+vwarp_pid=\$!
+ready=0
+for ((i = 0; i < 90; i++)); do
+  (exec 3<>/dev/tcp/127.0.0.1/$vwarp_p) 2>/dev/null && ready=1 && break
+  kill -0 \$vwarp_pid 2>/dev/null || break
+  sleep 1
+done
+if [ \$ready = 1 ]; then
+  /usr/local/bin/gost $gost_listen -F socks5://127.0.0.1:$vwarp_p &
+  sleep 1
+  $usque_cmd --http2 --connect-port $gost_p &
+  wait -n
+fi
+kill \$(jobs -p) 2>/dev/null
+wait
+exit 1
+EOF
+        ;;
+    esac
+  } > "$dir/run.sh"
+  chmod 700 "$dir/run.sh"
+
+  if command -v apk >/dev/null 2>&1; then
+    cat > "/etc/init.d/sb-proxy-$port" <<EOF
+#!/sbin/openrc-run
+description="Sing-Box local proxy $type ($port)"
+supervisor=supervise-daemon
+command="/bin/bash"
+command_args="$dir/run.sh"
+respawn_delay=5
+respawn_max=0
+output_log="$dir/run.log"
+error_log="$dir/run.log"
+depend() {
+  need net
+}
+start_pre() {
+  : > "$dir/run.log"
+}
+EOF
+    chmod +x "/etc/init.d/sb-proxy-$port"
+    rc-update add "sb-proxy-$port" default >/dev/null 2>&1
+    rc-service "sb-proxy-$port" restart >/dev/null 2>&1
+  else
+    cat > "/etc/systemd/system/sb-proxy-$port.service" <<EOF
+[Unit]
+Description=Sing-Box local proxy $type ($port)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/bin/bash $dir/run.sh
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+LimitNOFILE=1048576
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "sb-proxy-$port" >/dev/null 2>&1
+    systemctl restart "sb-proxy-$port"
+  fi
+}
+
+remove_proxy_service() {
+  local name="sb-proxy-$1"
+  if [ -f "/etc/systemd/system/$name.service" ]; then
+    systemctl disable --now "$name" >/dev/null 2>&1
+    rm -f "/etc/systemd/system/$name.service"
+    systemctl daemon-reload
+    systemctl reset-failed "$name" >/dev/null 2>&1
+  fi
+  if [ -f "/etc/init.d/$name" ]; then
+    rc-service "$name" stop >/dev/null 2>&1
+    rc-update del "$name" default >/dev/null 2>&1
+    rm -f "/etc/init.d/$name"
+  fi
+}
+
+remove_all_proxy_services() {
+  local f
+  for f in /etc/systemd/system/sb-proxy-[0-9]*.service /etc/init.d/sb-proxy-[0-9]*; do
+    [ -e "$f" ] || continue
+    f=${f##*/sb-proxy-}
+    remove_proxy_service "${f%.service}"
+  done
+}
+
+# 停止旧版脚本用 nohup 启动的进程。PID 在重启后可能已属于其他程序，因此只按进程名加启动参数匹配
+# 用法: stop_legacy_proxy <端口...>；不带参数时匹配所有使用本脚本目录的进程
+stop_legacy_proxy() {
+  local pid args p pids=""
+  for pid in $(pgrep -x 'usque|warp-plus|gost|sbwpph' 2>/dev/null); do
+    args=" $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) "
+    if [ $# -eq 0 ]; then
+      [[ "$args" == *"$SBFOLDER/"* ]] && pids+=" $pid"
+      continue
+    fi
+    for p in "$@"; do
+      [[ "$args" == *"127.0.0.1:$p "* || "$args" == *"127.0.0.1:$p/"* || "$args" == *" -p $p "* ]] && pids+=" $pid" && break
+    done
+  done
+  [ -z "$pids" ] && return
+  kill $pids 2>/dev/null
+  sleep 2
+  kill -9 $pids 2>/dev/null
+}
+
+# 将旧版 nohup 实例转为守护服务，端口、账户与分流规则保持不变
+migrate_proxy_instances() {
+  [ -s "$WARP_INST_FILE" ] || return
+  local port type country tag status dir missing
+  while IFS='|' read -r port type country tag status <&3; do
+    [[ "$type" =~ ^(usque|psiphon|chain)$ ]] || continue
+    proxy_service_exists "$port" && continue
+    dir="$SBFOLDER/warp_inst_${port}"
+    missing=""
+    [[ "$type" != "psiphon" && ( ! -x /usr/local/bin/usque || ! -s "$SBFOLDER/usque_${port}.json" ) ]] && missing=1
+    [[ "$type" != "usque" && ! -x "$SBFOLDER/warp-plus" ]] && missing=1
+    [[ "$type" == "chain" && ( ! -x /usr/local/bin/gost || ! -s "$dir/ports.conf" ) ]] && missing=1
+    if [ -n "$missing" ]; then
+      red "代理实例 [$tag] 缺少内核或配置文件，无法恢复，请删除后重新创建。"
+      sleep 2
+      continue
+    fi
+    green "正在将代理实例 [$tag] 转为守护服务..."
+    stop_legacy_proxy "$port" $(cat "$dir/ports.conf" 2>/dev/null)
+    install_proxy_service "$port" "$type" "$country"
+  done 3< "$WARP_INST_FILE"
+}
+
 init_warp_instances_db() {
   mkdir -p "$SBFOLDER"
   if [ ! -f "$WARP_INST_FILE" ]; then
@@ -8335,34 +8500,17 @@ parse_socks5_link() {
   clean_instance_processes() {
     local port="$1"
     local type="$2"
-    local inst_dir="$SBFOLDER/warp_inst_${port}"
 
     # warp-svc 由 systemd 管理，强制结束后会被拉起并自动重连，只能通过 warp-cli 断开
     if [[ "$type" == "warp-cli" ]]; then
       stop_warp_cli_proxy
       return
     fi
-    
-    if [ -d "$inst_dir" ]; then
-      if [ -s "$inst_dir/pids.conf" ]; then
-        while read -r pid; do
-          [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null
-        done < "$inst_dir/pids.conf"
-      fi
 
-      if [ -f "$inst_dir/ports.conf" ]; then
-        read aux_vp aux_gp < "$inst_dir/ports.conf"
-        for aux_p in "$aux_vp" "$aux_gp"; do
-          if [[ -n "$aux_p" ]]; then
-            local pids=$(ss -tunlp 2>/dev/null | grep -w "$aux_p" | grep -v "sing-box" | grep -oP 'pid=\K[0-9]+' | sort -u)
-            [[ -n "$pids" ]] && echo "$pids" | xargs kill -9 2>/dev/null
-          fi
-        done
-      fi
-    fi
-
-    local main_pids=$(ss -tunlp 2>/dev/null | grep -w "$port" | grep -v "sing-box" | grep -oP 'pid=\K[0-9]+' | sort -u)
-    [[ -n "$main_pids" ]] && echo "$main_pids" | xargs kill -9 2>/dev/null
+    remove_proxy_service "$port"
+    stop_legacy_proxy "$port" $(cat "$SBFOLDER/warp_inst_${port}/ports.conf" 2>/dev/null)
+    rm -f "$SBFOLDER/usque_${port}.json"
+    rm -rf "$SBFOLDER/warp_inst_${port}"
   }
 
   add_new_instance() {
@@ -8687,23 +8835,15 @@ parse_socks5_link() {
     inst_tag="socks-${inst_type}"
     [[ "$inst_country" != "NONE" ]] && inst_tag="socks-${inst_type}-${inst_country}-${inst_port}" || inst_tag="socks-${inst_type}-${inst_port}"
 
-    v4v6
-    local sw46=4
-    [[ -z "$v4" ]] && sw46=6
-
     green "正在启动代理实例 (端口: $inst_port, 类型: $inst_type)..."
 
     case "$inst_type" in
       usque)
         ensure_usque
-        local inst_usque_conf="$SBFOLDER/usque_${inst_port}.json"
-        if [ ! -f "$inst_usque_conf" ]; then
-          echo "y" | /usr/local/bin/usque register -c "$inst_usque_conf" >/dev/null 2>&1
+        if [ ! -f "$SBFOLDER/usque_${inst_port}.json" ]; then
+          echo "y" | /usr/local/bin/usque register -c "$SBFOLDER/usque_${inst_port}.json" >/dev/null 2>&1
         fi
-        nohup /usr/local/bin/usque socks -c "$inst_usque_conf" -b 127.0.0.1 -p "$inst_port" >/dev/null 2>&1 &
-        local warp_dir="$SBFOLDER/warp_inst_${inst_port}"
-        mkdir -p "$warp_dir"
-        echo $! >> "$warp_dir/pids.conf"
+        install_proxy_service "$inst_port" usque "$inst_country"
         ;;
       warp-cli)
         if ! start_warp_cli_proxy "$inst_port"; then
@@ -8713,48 +8853,43 @@ parse_socks5_link() {
         ;;
       psiphon)
         ensure_warp_plus
-        local warp_dir="$SBFOLDER/warp_inst_${inst_port}"
-        mkdir -p "$warp_dir"
-        (cd "$warp_dir" && nohup "$SBFOLDER/warp-plus" -b "127.0.0.1:$inst_port" --cfon --country "$inst_country" -$sw46 --endpoint 162.159.192.1:2408 --cache-dir "$warp_dir" >/dev/null 2>&1 & echo $! >> "$warp_dir/pids.conf")
+        install_proxy_service "$inst_port" psiphon "$inst_country"
         ;;
       chain)
+        local inst_usque_conf="$SBFOLDER/usque_${inst_port}.json"
         ensure_usque
         ensure_warp_plus
         ensure_gost
-
-        local vwarp_p=$(find_free_port 50000)
-        local gost_p=$(find_free_port 12345)
-        local inst_usque_conf="$SBFOLDER/usque_${inst_port}.json"
-
         if [ ! -f "$inst_usque_conf" ]; then
           echo "y" | /usr/local/bin/usque register -c "$inst_usque_conf" >/dev/null 2>&1
         fi
+        jq '.endpoint_h2_v4 = "127.0.0.1" | .endpoint_h2_v6 = "::1"' "$inst_usque_conf" > "$inst_usque_conf.tmp" && mv -f "$inst_usque_conf.tmp" "$inst_usque_conf"
 
-        jq --argjson gp "$gost_p" '.endpoint_h2_v4 = "127.0.0.1" | .endpoint_h2_v6 = "::1"' "$inst_usque_conf" > "$inst_usque_conf.tmp" && mv -f "$inst_usque_conf.tmp" "$inst_usque_conf"
-
-        local warp_dir="$SBFOLDER/warp_inst_${inst_port}"
-        mkdir -p "$warp_dir"
-        echo "$vwarp_p $gost_p" > "$warp_dir/ports.conf"
-        (cd "$warp_dir" && nohup "$SBFOLDER/warp-plus" -b "127.0.0.1:$vwarp_p" --cfon --country "$inst_country" -$sw46 --endpoint 162.159.192.1:2408 --cache-dir "$warp_dir" >/dev/null 2>&1 & echo $! >> "$warp_dir/pids.conf")
-        sleep 5
-        nohup /usr/local/bin/gost -D -L "tcp://127.0.0.1:$gost_p/162.159.198.2:443" -L "tcp://[::1]:$gost_p/162.159.198.2:443" -F "socks5://127.0.0.1:$vwarp_p" >/dev/null 2>&1 &
-        echo $! >> "$warp_dir/pids.conf"
-        sleep 2
-        nohup /usr/local/bin/usque socks -c "$inst_usque_conf" -b 127.0.0.1 -p "$inst_port" --http2 --connect-port "$gost_p" >/dev/null 2>&1 &
-        echo $! >> "$warp_dir/pids.conf"
+        mkdir -p "$SBFOLDER/warp_inst_${inst_port}"
+        echo "$(find_free_port 50000) $(find_free_port 12345)" > "$SBFOLDER/warp_inst_${inst_port}/ports.conf"
+        install_proxy_service "$inst_port" chain "$inst_country"
         ;;
     esac
 
-    green "正在检测实例 IP 连通性，请稍等 15 秒..."
-    sleep 15
-    local check_ip=$(curl -sm10 --socks5 "127.0.0.1:$inst_port" ifconfig.me 2>/dev/null || curl -sm10 -x socks5h://127.0.0.1:$inst_port ifconfig.me 2>/dev/null)
-    # 域名解析异常 (如上级网络使用 fake-ip) 不代表隧道不通，改用 IP 直接访问再确认一次
-    [[ -z "$check_ip" ]] && check_ip=$(curl -sm10 -x "socks5://127.0.0.1:$inst_port" https://1.1.1.1/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')
+    green "正在检测实例 IP 连通性，最多等待 90 秒..."
+    local check_ip="" wait_start=$SECONDS
+    while [ $((SECONDS - wait_start)) -lt 90 ]; do
+      check_ip=$(curl -sm6 -x "socks5h://127.0.0.1:$inst_port" ifconfig.me 2>/dev/null)
+      # 域名解析异常 (如上级网络使用 fake-ip) 不代表隧道不通，改用 IP 直接访问再确认一次
+      [[ -z "$check_ip" ]] && check_ip=$(curl -sm6 -x "socks5://127.0.0.1:$inst_port" https://1.1.1.1/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')
+      [[ -n "$check_ip" ]] && break
+      sleep 2
+    done
     if [[ -z "$check_ip" ]]; then
       red "错误：实例启动超时或 IP 获取失败！已被直接清理，不保存该出站记录。"
+      if [ -f "/etc/systemd/system/sb-proxy-$inst_port.service" ]; then
+        yellow "最近日志："
+        journalctl -u "sb-proxy-$inst_port" -n 8 -o cat --no-pager 2>/dev/null | cut -c1-200
+      elif [ -f "$SBFOLDER/warp_inst_${inst_port}/run.log" ]; then
+        yellow "最近日志："
+        tail -n 8 "$SBFOLDER/warp_inst_${inst_port}/run.log" | cut -c1-200
+      fi
       clean_instance_processes "$inst_port" "$inst_type"
-      rm -f "$SBFOLDER/usque_${inst_port}.json"
-      rm -rf "$SBFOLDER/warp_inst_${inst_port}"
       if ! systemctl is-active --quiet sing-box 2>/dev/null; then
         restartsb >/dev/null 2>&1 || true
       fi
@@ -8835,8 +8970,6 @@ parse_socks5_link() {
       green "正在停止端口 $del_port (Tag: $del_tag) 上的代理进程..."
       clean_instance_processes "$del_port" "$del_type"
       sed -i "${del_idx}d" "$WARP_INST_FILE"
-      rm -f "$SBFOLDER/usque_${del_port}.json"
-      rm -rf "$SBFOLDER/warp_inst_${del_port}"
       jq --arg ob "$del_tag" '.route.rules = [.route.rules[] | select(.outbound != $ob)]' "$SBFOLDER/sb.json" > /tmp/sb.json 2>/dev/null && mv /tmp/sb.json "$SBFOLDER/sb.json"
       green "实例 [$del_tag] 已成功停止并删除！"
     elif [ "$del_idx" -le $((total_socks + total_socks5)) ]; then
@@ -9608,14 +9741,18 @@ EOF
           sleep 1
           continue
         fi
-        grep -q '^[^|]*|warp-cli|' "$WARP_INST_FILE" 2>/dev/null && stop_warp_cli_proxy
+        while IFS='|' read -r c_port c_type _ <&3; do
+          [[ -n "$c_port" ]] && clean_instance_processes "$c_port" "$c_type"
+        done 3< "$WARP_INST_FILE"
+        remove_all_proxy_services
+        stop_legacy_proxy
         sed -i 'd' "$WARP_INST_FILE"
         sed -i 'd' "$DNS_SNI_INST_FILE"
         sed -i 'd' "$SS_INST_FILE"
         sed -i 'd' "$WG_INST_FILE"
         sed -i 'd' "$SOCKS5_INST_FILE"
-        ps -ef | grep -E '[s]bwpph|[w]arp-plus|[g]ost|[u]sque' | awk '{print $2}' | xargs kill -9 2>/dev/null
         rm -f "$SBFOLDER"/usque_*.json
+        rm -rf "$SBFOLDER"/warp_inst_*
         rebuild_singbox_outbounds
         restartsb
         green "已停止并清除所有出站与分流规则！"
@@ -9854,6 +9991,7 @@ unins() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json" 2>/dev/null)
   local vm_listen_port=$(echo "$clean_json" | jq -r ' (.inbounds[] | select(.tag == "vmess-ws-sb") | .listen_port) // empty' 2>/dev/null)
   [ -n "$vm_listen_port" ] && ps -ef | grep "[l]ocalhost:$vm_listen_port" | awk '{print $2}' | xargs kill 2>/dev/null
+  remove_all_proxy_services
   ps -ef | grep -E '[s]bwpph|[w]arp-plus|[g]ost|[u]sque|[c]loudflared|[c]addy' | awk '{print $2}' | xargs kill -9 2>/dev/null
   uninstall_warp_cli
   kill -15 $(pgrep -f 'websbox' 2>/dev/null) >/dev/null 2>&1
@@ -11169,4 +11307,5 @@ sb() {
 }
 
 # Start the script TUI
+migrate_proxy_instances
 sb
