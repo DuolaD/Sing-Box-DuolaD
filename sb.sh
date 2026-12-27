@@ -91,7 +91,7 @@ install_dependencies() {
     green "首次安装Sing-box脚本必要的依赖……"
     if command -v apk >/dev/null 2>&1; then
       apk update
-      apk add bash libc6-compat jq openssl procps busybox-extras iproute2 iputils coreutils expect git socat iptables grep tar tzdata util-linux virt-what
+      apk add bash libc6-compat jq openssl procps busybox-extras iproute2 iputils coreutils expect git socat iptables grep tar unzip tzdata util-linux virt-what
     else
       if [[ $release = "Centos" && ${vsid} =~ 8 ]]; then
         cd /etc/yum.repos.d/ && mkdir -p backup && mv *repo backup/ 2>/dev/null
@@ -126,7 +126,7 @@ install_dependencies() {
       fi
     fi
     
-    local packages=("curl" "openssl" "iptables" "tar" "expect" "wget" "xxd" "python3" "qrencode" "git")
+    local packages=("curl" "openssl" "iptables" "tar" "unzip" "expect" "wget" "xxd" "python3" "qrencode" "git")
     for pkg in "${packages[@]}"; do
       if ! command -v "$pkg" &> /dev/null; then
         if [ -x "$(command -v apt-get)" ]; then
@@ -8207,22 +8207,85 @@ inswarpplus() {
     done
   }
 
+  # 旧版脚本没有安装 unzip，已部署过的系统不会重跑依赖安装，因此使用前再确认一次
+  ensure_unzip() {
+    command -v unzip >/dev/null 2>&1 && return 0
+    green "正在安装 unzip..."
+    if command -v apk >/dev/null 2>&1; then
+      apk add unzip
+    elif command -v apt-get >/dev/null 2>&1; then
+      apt-get -o DPkg::Lock::Timeout=120 install -y unzip || { apt-get update && apt-get -o DPkg::Lock::Timeout=120 install -y unzip; }
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y unzip
+    else
+      yum install -y unzip
+    fi >/dev/null 2>&1
+    command -v unzip >/dev/null 2>&1 && return 0
+    red "unzip 安装失败，请手动安装后重试。"
+    return 1
+  }
+
+  # 获取 GitHub 仓库的最新版本号 (不含开头的 v)，API 限流或网络异常时为空
+  latest_release() {
+    curl -sL --max-time 10 "https://api.github.com/repos/$1/releases/latest" | grep -oP '"tag_name":\s*"v?\K[^"]+'
+  }
+
+  # 依次尝试各下载地址，直到成功解压出指定程序；全部失败时返回 1，不留下残缺文件
+  # 用法: fetch_core <名称> <安装路径> <压缩包内文件名> <下载地址...>
+  fetch_core() {
+    local name="$1" dest="$2" member="$3" url tmp
+    shift 3
+    tmp=$(mktemp -d "$SBFOLDER/download.XXXXXX") || return 1
+    for url in "$@"; do
+      green "正在下载 $name：${url##*/}"
+      if ! curl -fL -# --connect-timeout 15 --retry 2 -o "$tmp/archive" "$url"; then
+        yellow "$name 下载失败：$url"
+        continue
+      fi
+      if [[ "$url" == *.zip ]]; then
+        unzip -oq "$tmp/archive" "$member" -d "$tmp" >/dev/null 2>&1
+      else
+        tar -zxf "$tmp/archive" -C "$tmp" "$member" >/dev/null 2>&1
+      fi
+      if [ $? -eq 0 ] && [ -s "$tmp/$member" ] && chmod 755 "$tmp/$member" && mv -f "$tmp/$member" "$dest"; then
+        rm -rf "$tmp"
+        return 0
+      fi
+      yellow "$name 解压或安装失败，文件可能不完整。"
+    done
+    rm -rf "$tmp"
+    red "$name 安装失败，请检查网络与磁盘空间后重试。"
+    return 1
+  }
+
+  core_arch() {
+    case $(uname -m) in
+      aarch64) echo arm64 ;;
+      x86_64) echo amd64 ;;
+      *) red "不支持的架构：$(uname -m)" >&2; return 1 ;;
+    esac
+  }
+
   ensure_usque() {
-    if [ ! -e "/usr/local/bin/usque" ]; then
-      green "正在下载 Usque 二进制文件..."
-      case $(uname -m) in
-        aarch64) cpu=arm64;;
-        x86_64) cpu=amd64;;
-        *) red "不支持的架构" && return 1;;
-      esac
-      local usque_latest=$(curl -sL "https://api.github.com/repos/Diniboy1123/usque/releases/latest" | grep -oP '"tag_name":\s*"v\K[^"]+' | tr -d 'v')
-      usque_latest=${usque_latest:-'3.0.1'}
-      curl -L -o "$SBFOLDER/usque.zip" -# --retry 2 "https://github.com/Diniboy1123/usque/releases/download/v${usque_latest}/usque_${usque_latest}_linux_${cpu}.zip"
-      unzip -o "$SBFOLDER/usque.zip" -d "$SBFOLDER/" usque >/dev/null 2>&1
-      mv -f "$SBFOLDER/usque" "/usr/local/bin/usque"
-      chmod +x "/usr/local/bin/usque"
-      rm -f "$SBFOLDER/usque.zip"
-    fi
+    [ -x /usr/local/bin/usque ] && return 0
+    local cpu ver fallback=5.0.0 url="https://github.com/Diniboy1123/usque/releases/download"
+    cpu=$(core_arch) && ensure_unzip || return 1
+    ver=$(latest_release Diniboy1123/usque)
+    ver=${ver:-$fallback}
+    set -- "$url/v$ver/usque_${ver}_linux_$cpu.zip"
+    [ "$ver" != "$fallback" ] && set -- "$@" "$url/v$fallback/usque_${fallback}_linux_$cpu.zip"
+    fetch_core Usque /usr/local/bin/usque usque "$@"
+  }
+
+  register_usque() {
+    [ -s "$1" ] && return 0
+    local out
+    green "正在注册 WARP 账户..."
+    out=$(echo "y" | timeout 60 /usr/local/bin/usque register -c "$1" 2>&1)
+    [ -s "$1" ] && return 0
+    rm -f "$1"
+    red "WARP 账户注册失败：$(tail -n 1 <<< "$out" | cut -c1-200)"
+    return 1
   }
 
   # --- WARP-cli (Cloudflare 官方客户端) ---
@@ -8363,41 +8426,25 @@ inswarpplus() {
   }
 
   ensure_warp_plus() {
-    if [ ! -f "$SBFOLDER/warp-plus" ]; then
-      green "正在下载 vwarp (warp-plus) 二进制文件..."
-      case $(uname -m) in
-        aarch64) cpu=arm64;;
-        x86_64) cpu=amd64;;
-        *) red "不支持的架构" && return 1;;
-      esac
-      local vwarp_latest=$(curl -sL --max-time 10 "https://api.github.com/repos/voidr3aper-anon/Vwarp/releases/latest" | grep -oP '"tag_name":\s*"\K[^"]+')
-      vwarp_latest=${vwarp_latest:-"v2.2.2"}
-      curl -L -o "$SBFOLDER/warp-plus.zip" -# --retry 2 "https://github.com/voidr3aper-anon/Vwarp/releases/download/${vwarp_latest}/vwarp_linux-${cpu}.zip"
-      unzip -o "$SBFOLDER/warp-plus.zip" -d "$SBFOLDER/warp_plus_temp" >/dev/null 2>&1
-      mv -f "$SBFOLDER/warp_plus_temp/vwarp" "$SBFOLDER/warp-plus"
-      chmod +x "$SBFOLDER/warp-plus"
-      rm -rf "$SBFOLDER/warp-plus.zip" "$SBFOLDER/warp_plus_temp"
-    fi
+    [ -x "$SBFOLDER/warp-plus" ] && return 0
+    local cpu ver fallback=2.2.2 url="https://github.com/voidr3aper-anon/Vwarp/releases/download"
+    cpu=$(core_arch) && ensure_unzip || return 1
+    ver=$(latest_release voidr3aper-anon/Vwarp)
+    ver=${ver:-$fallback}
+    set -- "$url/v$ver/vwarp_linux-$cpu.zip"
+    [ "$ver" != "$fallback" ] && set -- "$@" "$url/v$fallback/vwarp_linux-$cpu.zip"
+    fetch_core Vwarp "$SBFOLDER/warp-plus" vwarp "$@"
   }
 
   ensure_gost() {
-    if [ ! -e "/usr/local/bin/gost" ]; then
-      green "正在下载 Gost 二进制文件..."
-      local cpu_gost=""
-      case $(uname -m) in
-        aarch64) cpu_gost=arm64;;
-        x86_64) cpu_gost=amd64;;
-        *) red "不支持的架构" && return 1;;
-      esac
-      local gost_latest=$(curl -sL "https://api.github.com/repos/go-gost/gost/releases/latest" | grep -oP '"tag_name":\s*"\K[^"]+')
-      local gost_ver=${gost_latest#v}
-      gost_ver=${gost_ver:-'2.11.5'}
-      curl -L -o "$SBFOLDER/gost.tar.gz" -# --retry 2 "https://github.com/go-gost/gost/releases/download/v${gost_ver}/gost_${gost_ver}_linux_${cpu_gost}.tar.gz"
-      tar -zxf "$SBFOLDER/gost.tar.gz" -C "$SBFOLDER" gost >/dev/null 2>&1
-      mv -f "$SBFOLDER/gost" "/usr/local/bin/gost"
-      chmod +x "/usr/local/bin/gost"
-      rm -f "$SBFOLDER/gost.tar.gz"
-    fi
+    [ -x /usr/local/bin/gost ] && return 0
+    local cpu ver fallback=3.3.3 url="https://github.com/go-gost/gost/releases/download"
+    cpu=$(core_arch) || return 1
+    ver=$(latest_release go-gost/gost)
+    ver=${ver:-$fallback}
+    set -- "$url/v$ver/gost_${ver}_linux_$cpu.tar.gz"
+    [ "$ver" != "$fallback" ] && set -- "$@" "$url/v$fallback/gost_${fallback}_linux_$cpu.tar.gz"
+    fetch_core Gost /usr/local/bin/gost gost "$@"
   }
 
 b64_decode_ss() {
@@ -9087,9 +9134,9 @@ parse_socks5_link() {
 
     case "$inst_type" in
       usque)
-        ensure_usque
-        if [ ! -f "$SBFOLDER/usque_${inst_port}.json" ]; then
-          echo "y" | /usr/local/bin/usque register -c "$SBFOLDER/usque_${inst_port}.json" >/dev/null 2>&1
+        if ! ensure_usque || ! register_usque "$SBFOLDER/usque_${inst_port}.json"; then
+          sleep 2
+          return 1
         fi
         install_proxy_service "$inst_port" usque "$inst_country"
         ;;
@@ -9100,16 +9147,17 @@ parse_socks5_link() {
         fi
         ;;
       psiphon)
-        ensure_warp_plus
+        if ! ensure_warp_plus; then
+          sleep 2
+          return 1
+        fi
         install_proxy_service "$inst_port" psiphon "$inst_country"
         ;;
       chain)
         local inst_usque_conf="$SBFOLDER/usque_${inst_port}.json"
-        ensure_usque
-        ensure_warp_plus
-        ensure_gost
-        if [ ! -f "$inst_usque_conf" ]; then
-          echo "y" | /usr/local/bin/usque register -c "$inst_usque_conf" >/dev/null 2>&1
+        if ! ensure_usque || ! ensure_warp_plus || ! ensure_gost || ! register_usque "$inst_usque_conf"; then
+          sleep 2
+          return 1
         fi
         jq '.endpoint_h2_v4 = "127.0.0.1" | .endpoint_h2_v6 = "::1"' "$inst_usque_conf" > "$inst_usque_conf.tmp" && mv -f "$inst_usque_conf.tmp" "$inst_usque_conf"
 
