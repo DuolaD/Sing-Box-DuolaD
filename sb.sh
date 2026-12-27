@@ -7265,6 +7265,189 @@ migrate_proxy_instances() {
   done 3< "$WARP_INST_FILE"
 }
 
+# --- 本地代理实例的健康检查 (sb-health 服务) ---
+# 每分钟通过每个实例实际访问一次网络，连续失败才重启该实例；服务器本身断网时只记录，不重启
+# 状态文件 proxy_health/<端口>: 状态(ok|bad|offline)|连续失败次数|已重启次数|本状态开始时间
+HEALTH_DIR="$SBFOLDER/proxy_health"
+HEALTH_LOG="$SBFOLDER/proxy_health.log"
+
+health_script() {
+  cat <<'EOF'
+#!/bin/bash
+# 由 Sing-Box 脚本自动生成，请勿手动修改
+base="$1"
+conf="$base/warp_instances.conf" dir="$base/proxy_health" log="$base/proxy_health.log"
+mkdir -p "$dir"
+
+event() { echo "$(date '+%m-%d %H:%M') [$1] $2" >> "$log"; }
+
+# 使用 IP 直接访问，避免把 DNS 故障误判为代理故障；两个目标都失败才算不通
+probe() {
+  curl -sm8 -o /dev/null -x "socks5://127.0.0.1:$1" https://1.1.1.1/cdn-cgi/trace ||
+    curl -sm8 -o /dev/null -x "socks5://127.0.0.1:$1" https://8.8.8.8/
+}
+
+server_online() {
+  curl -sm5 -o /dev/null https://1.1.1.1/cdn-cgi/trace || curl -sm5 -o /dev/null https://8.8.8.8/ ||
+    curl -sm5 -o /dev/null 'https://[2606:4700:4700::1111]/cdn-cgi/trace'
+}
+
+restart_instance() {
+  if [ "$2" = "warp-cli" ]; then
+    systemctl restart warp-svc
+  elif [ -f "/etc/systemd/system/sb-proxy-$1.service" ]; then
+    systemctl restart "sb-proxy-$1"
+  elif [ -f "/etc/init.d/sb-proxy-$1" ]; then
+    rc-service "sb-proxy-$1" restart
+  else
+    return 1
+  fi >/dev/null 2>&1
+}
+
+check_instance() {
+  local port="$1" type="$2" tag="$3" now state="" fails restarts since need
+  now=$(date +%s)
+  [ -f "$dir/$port" ] && IFS='|' read -r state fails restarts since < "$dir/$port"
+  state=${state:-ok} fails=${fails:-0} restarts=${restarts:-0} since=${since:-$now}
+
+  if probe "$port"; then
+    now=$(date +%s)
+    if [ "$state" != ok ]; then
+      event "$tag" "已恢复连接，中断约 $(((now - since + 59) / 60)) 分钟"
+      since=$now
+    fi
+    state=ok fails=0 restarts=0
+  elif ! server_online; then
+    if [ "$state" != offline ]; then
+      event "$tag" "服务器本身断网，等待网络恢复"
+      [ "$state" = ok ] && since=$now
+    fi
+    state=offline fails=0
+  else
+    [ "$state" = ok ] && since=$now && event "$tag" "连接异常"
+    state=bad fails=$((fails + 1))
+    # 连续 3 次不通就重启；重启 3 次仍未恢复则放慢到每 10 次一次
+    need=3
+    [ "$restarts" -ge 3 ] && need=10
+    if [ "$fails" -ge "$need" ] && restart_instance "$port" "$type"; then
+      fails=0 restarts=$((restarts + 1))
+      event "$tag" "连续 $need 次不通，已自动重启 (第 $restarts 次)"
+    fi
+  fi
+
+  # 检测期间实例可能已被删除
+  grep -q "^$port|" "$conf" 2>/dev/null || return
+  echo "$state|$fails|$restarts|$since" > "$dir/$port.tmp" && mv -f "$dir/$port.tmp" "$dir/$port"
+}
+
+# 开机后先给代理留出连接时间
+[ "$(cut -d. -f1 /proc/uptime)" -lt 60 ] && sleep 30
+while true; do
+  while IFS='|' read -r port type _ tag _; do
+    [ -n "$port" ] && check_instance "$port" "$type" "$tag" &
+  done < "$conf"
+  wait
+  for f in "$dir"/*; do
+    [ -f "$f" ] && ! grep -q "^${f##*/}|" "$conf" && rm -f "$f"
+  done
+  [ "$(wc -l < "$log" 2>/dev/null || echo 0)" -gt 300 ] && tail -n 200 "$log" > "$log.tmp" && mv -f "$log.tmp" "$log"
+  sleep 60
+done
+EOF
+}
+
+remove_health_service() {
+  if [ -f /etc/systemd/system/sb-health.service ]; then
+    systemctl disable --now sb-health >/dev/null 2>&1
+    rm -f /etc/systemd/system/sb-health.service
+    systemctl daemon-reload
+  fi
+  if [ -f /etc/init.d/sb-health ]; then
+    rc-service sb-health stop >/dev/null 2>&1
+    rc-update del sb-health default >/dev/null 2>&1
+    rm -f /etc/init.d/sb-health
+  fi
+  rm -rf "$HEALTH_DIR" "$HEALTH_LOG" "$SBFOLDER/proxy_health.sh"
+}
+
+# 有本地代理实例时确保健康检查正在运行，没有时移除；脚本更新后会自动换上新版检查程序
+sync_health_service() {
+  if [ ! -s "$WARP_INST_FILE" ]; then
+    remove_health_service
+    return
+  fi
+  local script="$SBFOLDER/proxy_health.sh"
+  if health_script | cmp -s - "$script"; then
+    systemctl is-active --quiet sb-health 2>/dev/null && return
+    [ -f /etc/init.d/sb-health ] && rc-service sb-health status >/dev/null 2>&1 && return
+  fi
+  health_script > "$script"
+  chmod 700 "$script"
+
+  if command -v apk >/dev/null 2>&1; then
+    cat > /etc/init.d/sb-health <<EOF
+#!/sbin/openrc-run
+description="Sing-Box local proxy health check"
+supervisor=supervise-daemon
+command="/bin/bash"
+command_args="$script $SBFOLDER"
+respawn_delay=5
+respawn_max=0
+depend() {
+  need net
+}
+EOF
+    chmod +x /etc/init.d/sb-health
+    rc-update add sb-health default >/dev/null 2>&1
+    rc-service sb-health restart >/dev/null 2>&1
+  else
+    cat > /etc/systemd/system/sb-health.service <<EOF
+[Unit]
+Description=Sing-Box local proxy health check
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/bin/bash $script $SBFOLDER
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable sb-health >/dev/null 2>&1
+    systemctl restart sb-health
+  fi
+}
+
+# 读取本地代理实例的真实状态，写入 PROXY_STATE (含颜色) 与 PROXY_BAD (1 为异常)
+get_proxy_state() {
+  local port="$1" type="$2" running=1 state fails restarts since
+  PROXY_BAD=1
+  if [ "$type" = "warp-cli" ]; then
+    systemctl is-active --quiet warp-svc 2>/dev/null || running=0
+  elif [ -f "/etc/init.d/sb-proxy-$port" ]; then
+    rc-service "sb-proxy-$port" status >/dev/null 2>&1 || running=0
+  elif [[ "$type" =~ ^(usque|psiphon|chain)$ ]]; then
+    systemctl is-active --quiet "sb-proxy-$port" 2>/dev/null || running=0
+  fi
+  if [ "$running" = 0 ]; then
+    PROXY_STATE="${red}已停止${plain}"
+    return
+  fi
+  # 超过 5 分钟没有更新的结果已不可信
+  if [ ! -f "$HEALTH_DIR/$port" ] || [ $(($(date +%s) - $(stat -c %Y "$HEALTH_DIR/$port"))) -gt 300 ]; then
+    PROXY_STATE="${yellow}检测中${plain}"
+    PROXY_BAD=0
+    return
+  fi
+  IFS='|' read -r state fails restarts since < "$HEALTH_DIR/$port"
+  case "$state" in
+    ok) PROXY_STATE="${green}正常${plain}"; PROXY_BAD=0 ;;
+    offline) PROXY_STATE="${red}服务器断网${plain}" ;;
+    *) PROXY_STATE="${red}异常，自动重连中${plain}" ;;
+  esac
+}
+
 init_warp_instances_db() {
   mkdir -p "$SBFOLDER"
   if [ ! -f "$WARP_INST_FILE" ]; then
@@ -8484,8 +8667,9 @@ parse_socks5_link() {
           local tag_str="Tag: $i_tag"
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
-          printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+          get_proxy_state "$i_port" "$i_type"
+          printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  %b\n" \
+            "$count" "$type_str" "$target_str" "$tag_str" "$PROXY_STATE"
           ((count++))
         done < "$WARP_INST_FILE"
       fi
@@ -8499,7 +8683,7 @@ parse_socks5_link() {
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
           printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+            "$count" "$type_str" "$target_str" "$tag_str" "已配置"
           ((count++))
         done < "$SOCKS5_INST_FILE"
       fi
@@ -8513,7 +8697,7 @@ parse_socks5_link() {
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
           printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+            "$count" "$type_str" "$target_str" "$tag_str" "已配置"
           ((count++))
         done < "$SS_INST_FILE"
       fi
@@ -8527,7 +8711,7 @@ parse_socks5_link() {
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
           printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+            "$count" "$type_str" "$target_str" "$tag_str" "已配置"
           ((count++))
         done < "$WG_INST_FILE"
       fi
@@ -8542,10 +8726,15 @@ parse_socks5_link() {
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
           printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$display_type" "$target_str" "$tag_str" "已启动"
+            "$count" "$display_type" "$target_str" "$tag_str" "已配置"
           ((count++))
         done < "$DNS_SNI_INST_FILE"
       fi
+    fi
+    if [ -s "$HEALTH_LOG" ]; then
+      echo -e "${blue}----------------------------------------------------------------------------------${plain}"
+      echo -e " 最近的连接事件："
+      tail -n 5 "$HEALTH_LOG" | sed 's/^/   /'
     fi
     echo -e "${blue}----------------------------------------------------------------------------------${plain}"
   }
@@ -8961,6 +9150,9 @@ parse_socks5_link() {
         sleep 2
         return 1
       fi
+      mkdir -p "$HEALTH_DIR"
+      echo "ok|0|0|$(date +%s)" > "$HEALTH_DIR/$inst_port"
+      sync_health_service
       green "代理实例 [$inst_tag] 已成功创建并写入 Sing-Box 出站！"
       sleep 2
     fi
@@ -9031,6 +9223,8 @@ parse_socks5_link() {
       green "正在停止端口 $del_port (Tag: $del_tag) 上的代理进程..."
       clean_instance_processes "$del_port" "$del_type"
       sed -i "${del_idx}d" "$WARP_INST_FILE"
+      rm -f "$HEALTH_DIR/$del_port"
+      sync_health_service
       jq --arg ob "$del_tag" '.route.rules = [.route.rules[] | select(.outbound != $ob)]' "$SBFOLDER/sb.json" > /tmp/sb.json 2>/dev/null && mv /tmp/sb.json "$SBFOLDER/sb.json"
       green "实例 [$del_tag] 已成功停止并删除！"
     elif [ "$del_idx" -le $((total_socks + total_socks5)) ]; then
@@ -9805,6 +9999,7 @@ EOF
         while IFS='|' read -r c_port c_type _ <&3; do
           [[ -n "$c_port" ]] && clean_instance_processes "$c_port" "$c_type"
         done 3< "$WARP_INST_FILE"
+        remove_health_service
         remove_all_proxy_services
         stop_legacy_proxy
         sed -i 'd' "$WARP_INST_FILE"
@@ -10052,6 +10247,7 @@ unins() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json" 2>/dev/null)
   local vm_listen_port=$(echo "$clean_json" | jq -r ' (.inbounds[] | select(.tag == "vmess-ws-sb") | .listen_port) // empty' 2>/dev/null)
   [ -n "$vm_listen_port" ] && ps -ef | grep "[l]ocalhost:$vm_listen_port" | awk '{print $2}' | xargs kill 2>/dev/null
+  remove_health_service
   remove_all_proxy_services
   ps -ef | grep -E '[s]bwpph|[w]arp-plus|[g]ost|[u]sque|[c]loudflared|[c]addy' | awk '{print $2}' | xargs kill -9 2>/dev/null
   uninstall_warp_cli
@@ -10512,18 +10708,6 @@ showprotocol() {
 
   # --- Section 3: Outbound Info ---
   if [[ "$SHOW_OUTBOUND_INFO" == "1" ]]; then
-    # Check if warp-cli is connected
-    warp_cli_connected=0
-    if command -v warp-cli >/dev/null 2>&1 && timeout 10 warp-cli --accept-tos status 2>/dev/null | grep -q "Connected"; then
-      warp_cli_connected=1
-    fi
-
-    # Check if warp-plus is running
-    warpplus_running=0
-    if [[ -n $(ps -e | grep -E 'warp-plus|sbwpph') ]]; then
-      warpplus_running=1
-    fi
-
     init_warp_instances_db
     local has_socks=0
     local has_socks5=0
@@ -10548,7 +10732,17 @@ showprotocol() {
       [[ $has_ss -eq 1 ]] && total_count=$((total_count + $(grep -c '|' "$SS_INST_FILE")))
       [[ $has_wg -eq 1 ]] && total_count=$((total_count + $(grep -c '|' "$WG_INST_FILE")))
       [[ $has_dns_sni -eq 1 ]] && total_count=$((total_count + $(grep -c '|' "$DNS_SNI_INST_FILE")))
-      echo -e "已出站通道状态：${green}已启动${plain} (共 ${total_count} 个出站通道)"
+      local bad_count=0 b_port b_type
+      while IFS='|' read -r b_port b_type _; do
+        [[ -z "$b_port" ]] && continue
+        get_proxy_state "$b_port" "$b_type"
+        bad_count=$((bad_count + PROXY_BAD))
+      done < "$WARP_INST_FILE"
+      if [[ $bad_count -gt 0 ]]; then
+        echo -e "已出站通道状态：${red}${bad_count} 个异常${plain} (共 ${total_count} 个出站通道，详情见主菜单 13)"
+      else
+        echo -e "已出站通道状态：${green}已启动${plain} (共 ${total_count} 个出站通道)"
+      fi
       echo -e "${blue}----------------------------------------------------------------------------------${plain}"
       local count=1
 
@@ -10561,8 +10755,9 @@ showprotocol() {
           local tag_str="Tag: $i_tag"
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
-          printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+          get_proxy_state "$i_port" "$i_type"
+          printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  %b\n" \
+            "$count" "$type_str" "$target_str" "$tag_str" "$PROXY_STATE"
           ((count++))
         done < "$WARP_INST_FILE"
       fi
@@ -10576,7 +10771,7 @@ showprotocol() {
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
           printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+            "$count" "$type_str" "$target_str" "$tag_str" "已配置"
           ((count++))
         done < "$SOCKS5_INST_FILE"
       fi
@@ -10590,7 +10785,7 @@ showprotocol() {
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
           printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+            "$count" "$type_str" "$target_str" "$tag_str" "已配置"
           ((count++))
         done < "$SS_INST_FILE"
       fi
@@ -10604,7 +10799,7 @@ showprotocol() {
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
           printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$type_str" "$target_str" "$tag_str" "已启动"
+            "$count" "$type_str" "$target_str" "$tag_str" "已配置"
           ((count++))
         done < "$WG_INST_FILE"
       fi
@@ -10619,7 +10814,7 @@ showprotocol() {
           [[ ${#target_str} -gt 28 ]] && target_str="${target_str:0:25}..."
           [[ ${#tag_str} -gt 28 ]] && tag_str="${tag_str:0:25}..."
           printf " ${green}[%-2d]${plain}  %-16s  %-28s  %-28s  ${green}%s${plain}\n" \
-            "$count" "$display_type" "$target_str" "$tag_str" "已启动"
+            "$count" "$display_type" "$target_str" "$tag_str" "已配置"
           ((count++))
         done < "$DNS_SNI_INST_FILE"
       fi
@@ -11371,5 +11566,6 @@ sb() {
 if [ -f "$SBFOLDER/sb.json" ]; then
   dedupe_outbounds
   migrate_proxy_instances
+  sync_health_service
 fi
 sb
