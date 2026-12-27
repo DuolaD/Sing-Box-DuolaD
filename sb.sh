@@ -7060,31 +7060,32 @@ proxy_service_exists() {
   [ -f "/etc/systemd/system/sb-proxy-$1.service" ] || [ -f "/etc/init.d/sb-proxy-$1" ]
 }
 
-# 用法: install_proxy_service <端口> <usque|psiphon|chain> <国家代码>
-# chain 类型需先写好 ports.conf (vwarp 端口 与 gost 端口)
-install_proxy_service() {
+# 输出实例的启动脚本，参数与 install_proxy_service 相同
+proxy_run_script() {
   local port="$1" type="$2" country="$3"
   local dir="$SBFOLDER/warp_inst_${port}"
   local usque_cmd="/usr/local/bin/usque socks -c $SBFOLDER/usque_${port}.json -b 127.0.0.1 -p $port"
   local vwarp_opts="--cfon --country $country \$ip_flag --endpoint 162.159.192.1:2408 --cache-dir $dir"
-  mkdir -p "$dir"
-  rm -f "$dir/pids.conf"
+  # 默认断线后要等有流量才重连，且会丢掉触发重连的第一个数据包；加上此参数则立即重连
+  # 旧版 Usque 没有此参数，直接加上会无法启动
+  if [ "$type" != "psiphon" ] && grep -q -- '--always-reconnect' <<< "$(/usr/local/bin/usque socks --help 2>&1)"; then
+    usque_cmd+=" --always-reconnect"
+  fi
 
-  {
-    echo '#!/bin/bash'
-    echo '# 由 Sing-Box 脚本自动生成，请勿手动修改'
-    echo "cd $dir || exit 1"
-    echo 'ip_flag=-4; ip -4 route show default 2>/dev/null | grep -q . || ip_flag=-6'
-    case "$type" in
-      usque) echo "exec $usque_cmd" ;;
-      psiphon) echo "exec $SBFOLDER/warp-plus -b 127.0.0.1:$port $vwarp_opts" ;;
-      chain)
-        local vwarp_p gost_p
-        read -r vwarp_p gost_p < "$dir/ports.conf"
-        local gost_listen="-L tcp://127.0.0.1:$gost_p/162.159.198.2:443"
-        [ -e /proc/net/if_inet6 ] && gost_listen+=" -L tcp://[::1]:$gost_p/162.159.198.2:443"
-        # 三个进程任意一个退出，就整组退出并由服务管理器重新拉起
-        cat <<EOF
+  echo '#!/bin/bash'
+  echo '# 由 Sing-Box 脚本自动生成，请勿手动修改'
+  echo "cd $dir || exit 1"
+  echo 'ip_flag=-4; ip -4 route show default 2>/dev/null | grep -q . || ip_flag=-6'
+  case "$type" in
+    usque) echo "exec $usque_cmd" ;;
+    psiphon) echo "exec $SBFOLDER/warp-plus -b 127.0.0.1:$port $vwarp_opts" ;;
+    chain)
+      local vwarp_p gost_p
+      read -r vwarp_p gost_p < "$dir/ports.conf"
+      local gost_listen="-L tcp://127.0.0.1:$gost_p/162.159.198.2:443"
+      [ -e /proc/net/if_inet6 ] && gost_listen+=" -L tcp://[::1]:$gost_p/162.159.198.2:443"
+      # 三个进程任意一个退出，就整组退出并由服务管理器重新拉起
+      cat <<EOF
 trap 'kill \$(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
 $SBFOLDER/warp-plus -b 127.0.0.1:$vwarp_p $vwarp_opts &
 vwarp_pid=\$!
@@ -7104,9 +7105,18 @@ kill \$(jobs -p) 2>/dev/null
 wait
 exit 1
 EOF
-        ;;
-    esac
-  } > "$dir/run.sh"
+      ;;
+  esac
+}
+
+# 用法: install_proxy_service <端口> <usque|psiphon|chain> <国家代码>
+# chain 类型需先写好 ports.conf (vwarp 端口 与 gost 端口)
+install_proxy_service() {
+  local port="$1" type="$2" country="$3"
+  local dir="$SBFOLDER/warp_inst_${port}"
+  mkdir -p "$dir"
+  rm -f "$dir/pids.conf"
+  proxy_run_script "$port" "$type" "$country" > "$dir/run.sh"
   chmod 700 "$dir/run.sh"
 
   if command -v apk >/dev/null 2>&1; then
@@ -7242,18 +7252,24 @@ dedupe_outbounds() {
   restartsb
 }
 
-# 将旧版 nohup 实例转为守护服务，端口、账户与分流规则保持不变
+# 将旧版 nohup 实例转为守护服务，并更新已有服务的启动参数；端口、账户与分流规则保持不变
 migrate_proxy_instances() {
   [ -s "$WARP_INST_FILE" ] || return
   local port type country tag status dir missing
   while IFS='|' read -r port type country tag status <&3; do
     [[ "$type" =~ ^(usque|psiphon|chain)$ ]] || continue
-    proxy_service_exists "$port" && continue
     dir="$SBFOLDER/warp_inst_${port}"
     missing=""
     [[ "$type" != "psiphon" && ( ! -x /usr/local/bin/usque || ! -s "$SBFOLDER/usque_${port}.json" ) ]] && missing=1
     [[ "$type" != "usque" && ! -x "$SBFOLDER/warp-plus" ]] && missing=1
     [[ "$type" == "chain" && ( ! -x /usr/local/bin/gost || ! -s "$dir/ports.conf" ) ]] && missing=1
+    if proxy_service_exists "$port"; then
+      [ -n "$missing" ] && continue
+      proxy_run_script "$port" "$type" "$country" | cmp -s - "$dir/run.sh" && continue
+      green "正在更新代理实例 [$tag] 的启动参数..."
+      install_proxy_service "$port" "$type" "$country"
+      continue
+    fi
     if [ -n "$missing" ]; then
       red "代理实例 [$tag] 缺少内核或配置文件，无法恢复，请删除后重新创建。"
       sleep 2
