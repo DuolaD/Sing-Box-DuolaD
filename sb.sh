@@ -7115,8 +7115,15 @@ rebuild_singbox_outbounds() {
         wg_item=$(echo "$wg_item" | jq --arg psk "$w_psk" '.peers[0] += {pre_shared_key: $psk}')
       fi
       if [ -n "$w_res" ]; then
-        local res_json=$(echo "$w_res" | tr ',' '\n' | jq -s .)
-        wg_item=$(echo "$wg_item" | jq --argjson res "$res_json" '. + {reserved: $res}')
+        # 支持 "1,2,3"、"[1, 2, 3]" 与 Base64 三种写法；sing-box 要求 reserved 写在 peers 内，且必须是 3 个 0-255 的数字
+        local res_str=$(echo "$w_res" | tr -d '[] \t"')
+        [[ "$res_str" =~ ^[A-Za-z0-9+/]{4}$ ]] && res_str=$(echo "$res_str" | base64 -d 2>/dev/null | od -An -tu1 | xargs | tr ' ' ',')
+        local res_json=$(jq -cn --arg r "$res_str" '$r | split(",") | map(tonumber) | select(length == 3 and all(.[]; . >= 0 and . <= 255 and . == floor))' 2>/dev/null)
+        if [ -n "$res_json" ]; then
+          wg_item=$(echo "$wg_item" | jq --argjson res "$res_json" '.peers[0] += {reserved: $res}')
+        else
+          yellow "提示：[$w_tag] 的 Reserved 值 ($w_res) 格式无效，已忽略。"
+        fi
       fi
       wg_eps=$(echo "$wg_eps" | jq --argjson item "$wg_item" '. + [$item]')
     done < "$WG_INST_FILE"
