@@ -7196,6 +7196,52 @@ stop_legacy_proxy() {
   kill -9 $pids 2>/dev/null
 }
 
+# 写入一条出栈记录并应用到 sing-box。重复标签或无效配置会让 sing-box 整个无法启动，
+# 因此先查重，再用 sing-box check 校验，不通过则还原，不影响正在运行的服务
+# 用法: commit_outbound <实例文件> <标签> <记录>
+commit_outbound() {
+  local file="$1" tag="$2" line="$3" out
+  init_warp_instances_db
+  if grep -qsF "|${tag}|" "$WARP_INST_FILE" "$DNS_SNI_INST_FILE" "$SS_INST_FILE" "$WG_INST_FILE" "$SOCKS5_INST_FILE"; then
+    red "出栈 [$tag] 已存在，请先删除原有出栈再重新添加。"
+    return 1
+  fi
+  cp -p "$SBFOLDER/sb.json" "$SBFOLDER/sb.json.rollback"
+  cp -p "$file" "$file.rollback"
+  echo "$line" >> "$file"
+  rebuild_singbox_outbounds
+  if ! out=$("$SBFOLDER/sing-box" check -c "$SBFOLDER/sb.json" 2>&1); then
+    mv -f "$SBFOLDER/sb.json.rollback" "$SBFOLDER/sb.json"
+    mv -f "$file.rollback" "$file"
+    red "Sing-box 配置检查未通过，已还原，未添加该出栈：$(tail -n 1 <<< "$out")"
+    return 1
+  fi
+  rm -f "$SBFOLDER/sb.json.rollback" "$file.rollback"
+  restartsb
+}
+
+# 清理旧版脚本写入的重复记录 (同一标签只保留第一条)，恢复因此无法启动的 sing-box
+# SNI 记录重复不影响启动，且可能各自绑定了不同域名，因此保留
+dedupe_outbounds() {
+  local item file col changed=""
+  for item in "$WARP_INST_FILE:4" "$DNS_SNI_INST_FILE:5" "$SS_INST_FILE:5" "$WG_INST_FILE:7" "$SOCKS5_INST_FILE:5"; do
+    file="${item%:*}" col="${item##*:}"
+    [ -s "$file" ] || continue
+    awk -F'|' -v c="$col" '$1 == "sni" || $c == "" || !seen[$c]++' "$file" > "$file.tmp"
+    if cmp -s "$file" "$file.tmp"; then
+      rm -f "$file.tmp"
+    else
+      cat "$file.tmp" > "$file"
+      rm -f "$file.tmp"
+      changed=1
+    fi
+  done
+  [ -z "$changed" ] && return
+  yellow "检测到重复的出栈记录，正在清理并重启 Sing-box..."
+  rebuild_singbox_outbounds
+  restartsb
+}
+
 # 将旧版 nohup 实例转为守护服务，端口、账户与分流规则保持不变
 migrate_proxy_instances() {
   [ -s "$WARP_INST_FILE" ] || return
@@ -7959,11 +8005,18 @@ inswarpplus() {
   sbactive
   init_warp_instances_db
 
+  # 除了正在监听的端口，已有实例登记的端口也视为占用：实例暂时停止时端口会空出来，不能再分配
+  port_in_use() {
+    ss -tnl 2>/dev/null | awk '{print $4}' | grep -q ":$1\$" && return 0
+    grep -qs "^$1|" "$WARP_INST_FILE" && return 0
+    cat "$SBFOLDER"/warp_inst_*/ports.conf 2>/dev/null | grep -qw "$1"
+  }
+
   find_free_port() {
     local start_port=${1:-40000}
     local port=$start_port
     while true; do
-      if [[ -z $(ss -tunlp 2>/dev/null | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") ]]; then
+      if ! port_in_use "$port"; then
         echo "$port"
         return 0
       fi
@@ -8586,9 +8639,10 @@ parse_socks5_link() {
       dns_port=${dns_port:-53}
 
       local dns_tag="dns-udp-${dns_ip}-${dns_port}"
-      echo "dns|${dns_port}|$(format_uri_host "$dns_ip"):${dns_port}||${dns_tag}|running|domain|" >> "$DNS_SNI_INST_FILE"
-      rebuild_singbox_outbounds
-      restartsb
+      if ! commit_outbound "$DNS_SNI_INST_FILE" "$dns_tag" "dns|${dns_port}|$(format_uri_host "$dns_ip"):${dns_port}||${dns_tag}|running|domain|"; then
+        sleep 2
+        return 1
+      fi
       green "DNS 代理服务 [$dns_tag] 已成功创建！请前往【主菜单 5】绑定域名分流规则。"
       sleep 2
       return
@@ -8599,9 +8653,10 @@ parse_socks5_link() {
       [[ -z "$sni_ip" ]] && red "IP 不能为空！" && return
 
       local sni_tag="sni-hosts-${sni_ip}"
-      echo "sni|443|${sni_ip}||${sni_tag}|running|domain|" >> "$DNS_SNI_INST_FILE"
-      rebuild_singbox_outbounds
-      restartsb
+      if ! commit_outbound "$DNS_SNI_INST_FILE" "$sni_tag" "sni|443|${sni_ip}||${sni_tag}|running|domain|"; then
+        sleep 2
+        return 1
+      fi
       green "SNI 反向代理服务 [$sni_tag] 已成功创建！请前往【主菜单 5】绑定域名分流规则。"
       sleep 2
       return
@@ -8681,9 +8736,10 @@ parse_socks5_link() {
       fi
 
       local ss_tag="ss-out-${ss_server}-${ss_port}"
-      echo "${ss_server}|${ss_port}|${ss_method}|${ss_password}|${ss_tag}|running" >> "$SS_INST_FILE"
-      rebuild_singbox_outbounds
-      restartsb
+      if ! commit_outbound "$SS_INST_FILE" "$ss_tag" "${ss_server}|${ss_port}|${ss_method}|${ss_password}|${ss_tag}|running"; then
+        sleep 2
+        return 1
+      fi
       green "Shadowsocks 代理服务 [$ss_tag] 已成功创建！请前往【主菜单 5】绑定域名分流规则。"
       sleep 2
       return
@@ -8750,9 +8806,10 @@ parse_socks5_link() {
 
       local clean_ep=$(echo "$wg_endpoint" | tr ':' '-')
       local wg_tag="wg-out-${clean_ep}"
-      echo "${wg_endpoint}|${wg_pvk}|${wg_addrs}|${wg_pbk}|${wg_psk}|${wg_reserved}|${wg_tag}|running" >> "$WG_INST_FILE"
-      rebuild_singbox_outbounds
-      restartsb
+      if ! commit_outbound "$WG_INST_FILE" "$wg_tag" "${wg_endpoint}|${wg_pvk}|${wg_addrs}|${wg_pbk}|${wg_psk}|${wg_reserved}|${wg_tag}|running"; then
+        sleep 2
+        return 1
+      fi
       green "WireGuard 代理服务 [$wg_tag] 已成功创建！请前往【主菜单 5】绑定域名分流规则。"
       sleep 2
       return
@@ -8813,9 +8870,10 @@ parse_socks5_link() {
         s5_tag="${s5_tag}-$(date +%s)"
       fi
 
-      echo "${s5_server}|${s5_port}|${s5_user}|${s5_password}|${s5_tag}|running" >> "$SOCKS5_INST_FILE"
-      rebuild_singbox_outbounds
-      restartsb
+      if ! commit_outbound "$SOCKS5_INST_FILE" "$s5_tag" "${s5_server}|${s5_port}|${s5_user}|${s5_password}|${s5_tag}|running"; then
+        sleep 2
+        return 1
+      fi
       green "Socks5 代理服务 [$s5_tag] 已成功创建！请前往【主菜单 5】绑定域名分流规则。"
       sleep 2
       return
@@ -8827,9 +8885,10 @@ parse_socks5_link() {
     readp "自定义该实例 Socks5 监听端口（默认推荐 $rec_port）：" inst_port
     inst_port=${inst_port:-$rec_port}
 
-    until [[ -z $(ss -tunlp 2>/dev/null | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$inst_port") ]]; do
-      yellow "端口 $inst_port 被占用，请重新输入端口"
-      readp "自定义端口:" inst_port
+    until [[ "$inst_port" =~ ^[1-9][0-9]{0,4}$ && "$inst_port" -le 65535 ]] && ! port_in_use "$inst_port"; do
+      yellow "端口 $inst_port 无效、被占用或已分配给其他实例，请重新输入端口"
+      readp "自定义端口 (回车使用 $rec_port):" inst_port
+      inst_port=${inst_port:-$rec_port}
     done
 
     inst_tag="socks-${inst_type}"
@@ -8897,9 +8956,11 @@ parse_socks5_link() {
       return 1
     else
       green "实例获取出口 IP 成功：$check_ip"
-      echo "${inst_port}|${inst_type}|${inst_country}|${inst_tag}|running" >> "$WARP_INST_FILE"
-      rebuild_singbox_outbounds
-      restartsb
+      if ! commit_outbound "$WARP_INST_FILE" "$inst_tag" "${inst_port}|${inst_type}|${inst_country}|${inst_tag}|running"; then
+        clean_instance_processes "$inst_port" "$inst_type"
+        sleep 2
+        return 1
+      fi
       green "代理实例 [$inst_tag] 已成功创建并写入 Sing-Box 出站！"
       sleep 2
     fi
@@ -11307,5 +11368,8 @@ sb() {
 }
 
 # Start the script TUI
-migrate_proxy_instances
+if [ -f "$SBFOLDER/sb.json" ]; then
+  dedupe_outbounds
+  migrate_proxy_instances
+fi
 sb
