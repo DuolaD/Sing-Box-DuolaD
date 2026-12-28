@@ -91,7 +91,10 @@ install_dependencies() {
     green "首次安装Sing-box脚本必要的依赖……"
     if command -v apk >/dev/null 2>&1; then
       apk update
-      apk add bash libc6-compat jq openssl procps busybox-extras iproute2 iputils coreutils expect git socat iptables grep tar unzip tzdata util-linux virt-what
+      apk add bash libc6-compat jq openssl procps busybox-extras iproute2 iputils coreutils expect git socat iptables grep tar unzip tzdata util-linux curl wget
+      # 这两个包在 community 源，默认没有启用；apk 只要缺一个包就会全部不装，因此单独安装
+      apk add virt-what >/dev/null 2>&1
+      apk add libqrencode-tools >/dev/null 2>&1
     else
       if [[ $release = "Centos" && ${vsid} =~ 8 ]]; then
         cd /etc/yum.repos.d/ && mkdir -p backup && mv *repo backup/ 2>/dev/null
