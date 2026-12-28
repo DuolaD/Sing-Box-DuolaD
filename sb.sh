@@ -10526,13 +10526,98 @@ sbsm() {
   echo
 }
 
-sblog() {
+# 持续显示日志，按 Ctrl+C 只结束日志、不退出脚本
+follow_log() {
   red "退出日志 Ctrl+c"
-  if command -v apk >/dev/null 2>&1; then
-    yellow "暂不支持alpine查看日志"
-  else
-    journalctl -u sing-box.service -o cat -f
-  fi
+  trap ':' INT
+  "$@"
+  trap - INT
+  echo
+}
+
+show_log() {
+  local kind="$1" port="$2"
+  case "$kind" in
+    singbox)
+      if command -v apk >/dev/null 2>&1; then
+        yellow "Alpine 上的 Sing-box 服务没有保存运行日志，以下是配置检查结果："
+        "$SBFOLDER/sing-box" check -c "$SBFOLDER/config.json" -C "$SBFOLDER/conf/" && green "配置正常"
+      else
+        follow_log journalctl -u sing-box.service -o cat -n 50 -f
+      fi
+      ;;
+    proxy)
+      if [ -f "/etc/init.d/sb-proxy-$port" ]; then
+        follow_log tail -n 50 -F "$SBFOLDER/warp_inst_${port}/run.log"
+      else
+        follow_log journalctl -u "sb-proxy-$port" --no-hostname -n 50 -f
+      fi
+      ;;
+    warpcli) follow_log journalctl -u warp-svc --no-hostname -n 50 -f ;;
+    health)
+      if [ -s "$HEALTH_LOG" ]; then
+        follow_log tail -n 50 -F "$HEALTH_LOG"
+      else
+        green "目前没有异常或重连记录"
+      fi
+      ;;
+    argotemp)
+      if [ -f /etc/systemd/system/argo-temp.service ]; then
+        yellow "服务记录 (重启、换域名)："
+        journalctl -u argo-temp --no-hostname -n 10 --no-pager
+        yellow "隧道日志："
+      fi
+      follow_log tail -n 50 -F "$SBFOLDER/argo.log"
+      ;;
+    argo) follow_log journalctl -u argo --no-hostname -n 50 -f ;;
+  esac
+}
+
+sblog() {
+  local kinds ports names port type country tag rest i choice
+  while true; do
+    kinds=(singbox) ports=("") names=("Sing-box")
+    while IFS='|' read -r port type country tag rest; do
+      [ -z "$port" ] && continue
+      if [ "$type" = "warp-cli" ]; then
+        kinds+=(warpcli)
+      elif proxy_service_exists "$port"; then
+        kinds+=(proxy)
+      else
+        continue
+      fi
+      get_proxy_state "$port" "$type"
+      ports+=("$port")
+      names+=("$type (端口 $port，$tag)  $PROXY_STATE")
+    done < <(cat "$WARP_INST_FILE" 2>/dev/null)
+    if [ ${#kinds[@]} -gt 1 ]; then
+      kinds+=(health); ports+=(""); names+=("本地代理的断线与重连记录")
+    fi
+    if argo_temp_installed; then
+      kinds+=(argotemp); ports+=(""); names+=("Argo 临时隧道")
+    fi
+    if [ -f /etc/systemd/system/argo.service ]; then
+      kinds+=(argo); ports+=(""); names+=("Argo 固定隧道")
+    fi
+
+    echo
+    green "请选择要查看的日志："
+    for i in "${!kinds[@]}"; do
+      echo -e "${yellow}$((i + 1)): ${names[i]}${plain}"
+    done
+    yellow "0: 返回主菜单"
+    readp "请选择【0-${#kinds[@]}】(回车默认 1):" choice || return
+    choice=${choice:-1}
+    if [ "$choice" = 0 ]; then
+      sb
+      return
+    fi
+    if [[ ! "$choice" =~ ^[1-9][0-9]?$ ]] || [ "$choice" -gt ${#kinds[@]} ]; then
+      red "输入错误，请重新选择"
+      continue
+    fi
+    show_log "${kinds[choice-1]}" "${ports[choice-1]}"
+  done
 }
 
 
@@ -11624,7 +11709,7 @@ sb() {
   green " 8. 更新/切换/指定 Sing-box 内核版本"
   white "--------------------------------------------------------------------------------"
   green " 9. 刷新并查看节点 【Mihomo/SFA+SFI+SFW三合一配置/分享链接】"
-  green "10. 查看 Sing-box 运行日志"
+  green "10. 查看运行日志 (Sing-box / 本地代理 / Argo)"
   green "11. 更改系统设置"
   green "12. 管理 Cloudflare WARP"
   green "13. 管理出栈设置"
