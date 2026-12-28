@@ -5309,6 +5309,24 @@ warpwg() {
   pvk="$priv" v6="$new_v6" res="$new_res"
 }
 
+# 检测 sing-box 正在使用的 WARP 连接：0 正常，1 不通，2 无法检测 (未启用分流或 Sing-box 未运行)
+test_warp_live() {
+  [ -f "$WARP_HEALTH_CONF" ] || return 2
+  local addr=$(jq -r '.experimental.clash_api.external_controller // empty' "$WARP_HEALTH_CONF" 2>/dev/null)
+  local secret=$(jq -r '.experimental.clash_api.secret // empty' "$WARP_HEALTH_CONF" 2>/dev/null)
+  local url code
+  for url in https://1.1.1.1/cdn-cgi/trace https://8.8.8.8/; do
+    code=$(curl -sm8 --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $secret" \
+      "http://$addr/proxies/warp-out/delay?timeout=5000&url=$url")
+    case "$code" in
+      200) return 0 ;;
+      503|504) ;;
+      *) return 2 ;;
+    esac
+  done
+  return 1
+}
+
 test_warp_204() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
   local ep_json=$(echo "$clean_json" | jq '.endpoints // []' 2>/dev/null)
@@ -5674,6 +5692,13 @@ changewg() {
   elif [ "$menu" = "3" ]; then
     echo
     green "正在进行 WireGuard 出站连通性测试 (https://www.google.com/generate_204)..."
+    test_warp_live
+    case $? in
+      0) green "Sing-box 正在使用的 WARP 连接：正常" ;;
+      1) red "Sing-box 正在使用的 WARP 连接：不通" ;;
+      *) yellow "Sing-box 正在使用的 WARP 连接：无法检测 (未设置 WARP 分流或 Sing-box 未运行)" ;;
+    esac
+    yellow "以下为另外新建一条临时连接的测试，结果不代表正在使用的连接："
     local test_res=$(test_warp_204)
     if [[ "$test_res" == *"204"* ]]; then
       green "测试结果：$test_res"
@@ -5685,7 +5710,7 @@ changewg() {
     changewg
   elif [ "$menu" = "4" ]; then
     echo
-    green "正在进行 WireGuard 出站 IP 及地区检测..."
+    green "正在进行 WireGuard 出站 IP 及地区检测 (使用新建的临时连接)..."
     echo
     test_warp_ip
     echo
