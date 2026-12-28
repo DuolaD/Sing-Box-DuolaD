@@ -1590,7 +1590,7 @@ get_free_acme_port() {
 # 旧版安装时没有生成 self_cert.pem，用当前的自签证书补上，证书指纹不变
 restore_self_cert() {
   [[ -s /var/Sing-Box-DuolaD/self_cert.pem && -s /var/Sing-Box-DuolaD/self_private.key ]] && return 1
-  [[ "$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null)" == "self" ]] || return 1
+  [[ "$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")" == "self" ]] || return 1
   [[ -s /var/Sing-Box-DuolaD/cert.pem && -s /var/Sing-Box-DuolaD/private.key ]] || return 1
   cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/self_cert.pem && \
   cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/self_private.key
@@ -1624,9 +1624,18 @@ cert_reload_cmd() {
   printf '%s' "${cmd//@T/$1}"
 }
 
+# 颁发者与使用者相同即为自签证书
+is_self_signed_file() {
+  [[ -s "$1" ]] || return 1
+  local subject=$(openssl x509 -noout -subject -in "$1" 2>/dev/null)
+  local issuer=$(openssl x509 -noout -issuer -in "$1" 2>/dev/null)
+  [[ -n "$issuer" && "${subject#*=}" == "${issuer#*=}" ]]
+}
+
 # 修正旧版安装的证书续期：
 # 1. Caddy 自动占用 80 端口做跳转，acme.sh 续期时无法监听，需要让出端口
 # 2. 续期命令使用 reload，无法让 Caddy 换上新证书，还会覆盖其他类型的默认证书，需要更新
+# 3. 被证书菜单误覆盖的 IP 或域名证书，需要恢复
 migrate_cert_renewal() {
   local conf type old new free_port_80=false need_restart=false
   if [[ -f /usr/local/bin/caddy ]] && grep -q "reverse_proxy" /etc/caddy/Caddyfile 2>/dev/null && \
@@ -1639,11 +1648,20 @@ migrate_cert_renewal() {
   for conf in ~/.acme.sh/*/*.conf; do
     [[ -f "$conf" ]] || continue
     grep -qE "^Le_RealFullChainPath='/var/Sing-Box-DuolaD/(ip|domain)_cert\.pem'" "$conf" || continue
+    type="domain"
+    grep -q "^Le_RealFullChainPath='/var/Sing-Box-DuolaD/ip_cert\.pem'" "$conf" && type="ip"
+    # 旧版打开证书菜单时可能用自签证书覆盖了这张证书，从 acme.sh 保存的原件恢复
+    # 换过域名或 IP 时会有多份原件，无法确定用哪一份，不自动恢复
+    if is_self_signed_file "/var/Sing-Box-DuolaD/${type}_cert.pem" && \
+       [[ -s "${conf%/*}/fullchain.cer" && -s "${conf%.conf}.key" ]] && \
+       [[ $(grep -l "^Le_RealFullChainPath='/var/Sing-Box-DuolaD/${type}_cert\.pem'" ~/.acme.sh/*/*.conf | wc -l) -eq 1 ]]; then
+      cp -f "${conf%/*}/fullchain.cer" "/var/Sing-Box-DuolaD/${type}_cert.pem"
+      cp -f "${conf%.conf}.key" "/var/Sing-Box-DuolaD/${type}_private.key"
+      need_restart=true
+    fi
     # 申请时经 Caddy 的 80 端口转发，现在改回由 acme.sh 直接监听
     $free_port_80 && sed -i "/^Le_HTTPPort=/d" "$conf"
     old=$(sed -n "s/^Le_ReloadCmd='__ACME_BASE64__START_\(.*\)__ACME_BASE64__END_'$/\1/p" "$conf" | base64 -d 2>/dev/null)
-    type="domain"
-    grep -q "^Le_RealFullChainPath='/var/Sing-Box-DuolaD/ip_cert\.pem'" "$conf" && type="ip"
     new=$(cert_reload_cmd "$type")
     [[ "$new" == "$old" ]] && continue
     [[ "$old" == *"reload caddy"* ]] && need_restart=true
@@ -6335,39 +6353,27 @@ ssl_certificate_settings() {
   local has_self=false
   local has_ip=false
   local has_domain=false
-  
-  if [[ -s "/var/Sing-Box-DuolaD/self_cert.pem" && -s "/var/Sing-Box-DuolaD/self_private.key" ]]; then
-    has_self=true
-  fi
-  
+  [[ -s "/var/Sing-Box-DuolaD/self_cert.pem" && -s "/var/Sing-Box-DuolaD/self_private.key" ]] && has_self=true
+  [[ -s "/var/Sing-Box-DuolaD/ip_cert.pem" && -s "/var/Sing-Box-DuolaD/ip_private.key" ]] && has_ip=true
+  [[ -s "/var/Sing-Box-DuolaD/domain_cert.pem" && -s "/var/Sing-Box-DuolaD/domain_private.key" ]] && has_domain=true
+
+  # 默认类型的证书文件缺失时才从 cert.pem 补上；cert.pem 可能是其他类型的证书，要先核对
   if [[ -s "/var/Sing-Box-DuolaD/cert.pem" && -s "/var/Sing-Box-DuolaD/private.key" ]]; then
     local cert_type_log=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type_log" == "self" ]]; then
-      if ! $has_self; then
-        cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/self_cert.pem
-        cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/self_private.key
-        has_self=true
-      fi
-    elif [[ "$cert_type_log" == "ip" ]]; then
-      if ! $has_ip; then
-        cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/ip_cert.pem
-        cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/ip_private.key
-        has_ip=true
-      fi
-    elif [[ "$cert_type_log" == "domain" ]]; then
-      if ! $has_domain; then
-        cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/domain_cert.pem
-        cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/domain_private.key
-        has_domain=true
-      fi
+    local cert_has_ip=false
+    openssl x509 -noout -text -in /var/Sing-Box-DuolaD/cert.pem 2>/dev/null | grep -q "IP Address:" && cert_has_ip=true
+    if [[ "$cert_type_log" == "self" ]] && ! $has_self; then
+      restore_self_cert && has_self=true
+    elif [[ "$cert_type_log" == "ip" ]] && ! $has_ip && $cert_has_ip; then
+      cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/ip_cert.pem
+      cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/ip_private.key
+      has_ip=true
+    elif [[ "$cert_type_log" == "domain" ]] && ! $has_domain && ! $cert_has_ip && \
+         ! is_self_signed_file /var/Sing-Box-DuolaD/cert.pem; then
+      cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/domain_cert.pem
+      cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/domain_private.key
+      has_domain=true
     fi
-  fi
-  
-  if [[ -s "/var/Sing-Box-DuolaD/ip_cert.pem" && -s "/var/Sing-Box-DuolaD/ip_private.key" ]]; then
-    has_ip=true
-  fi
-  if [[ -s "/var/Sing-Box-DuolaD/domain_cert.pem" && -s "/var/Sing-Box-DuolaD/domain_private.key" ]]; then
-    has_domain=true
   fi
 
   local active_type="未知"
