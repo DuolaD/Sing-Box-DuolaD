@@ -1343,7 +1343,7 @@ inssbjsonser() {
         "peers": [
           {
             "address": "'"${endip}"'",
-            "port": 2408,
+            "port": '"${endport:-2408}"',
             "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
             "allowed_ips": [
               "0.0.0.0/0",
@@ -5307,6 +5307,56 @@ warpwg() {
   new_res=$(echo "$client_id" | base64 -d 2>/dev/null | od -An -tu1 | awk 'NF == 3 {print "[" $1 "," $2 "," $3 "]"}')
   [ -n "$new_v6" ] && [ -n "$new_res" ] || return 1
   pvk="$priv" v6="$new_v6" res="$new_res"
+}
+
+# 用临时实例测试一个 WARP 对端 (账户取自 pvk / v6 / res)，能通时返回 0
+test_warp_peer() {
+  local addr="$1" port="$2" dir listen pid rc=1
+  dir=$(mktemp -d) || return 1
+  while true; do
+    listen=$(shuf -i 20000-32000 -n 1)
+    ss -tnl 2>/dev/null | awk '{print $4}' | grep -q ":$listen\$" || break
+  done
+  jq -n --arg k "$pvk" --arg v6 "$v6/128" --argjson r "$res" --arg a "$addr" --argjson p "$port" \
+    --argjson l "$listen" --arg s "${ipv:-prefer_ipv4}" '{
+      log: {disabled: true},
+      dns: {servers: [{tag: "remote-dns", type: "udp", server: "1.1.1.1"}], strategy: $s},
+      inbounds: [{type: "socks", listen: "127.0.0.1", listen_port: $l}],
+      endpoints: [{type: "wireguard", tag: "warp-out", address: ["172.16.0.2/32", $v6], private_key: $k,
+        peers: [{address: $a, port: $p, public_key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+          allowed_ips: ["0.0.0.0/0", "::/0"], reserved: $r}]}],
+      route: {final: "warp-out", default_domain_resolver: "remote-dns"}
+    }' > "$dir/warp.json"
+  "$SBFOLDER/sing-box" run -c "$dir/warp.json" >/dev/null 2>&1 &
+  pid=$!
+  sleep 0.5
+  curl -sm5 -o /dev/null -x "socks5://127.0.0.1:$listen" https://1.1.1.1/cdn-cgi/trace && rc=0
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  rm -rf "$dir"
+  return $rc
+}
+
+# 安装时选出能连通的 WARP 官方对端，写入 endip / endport；最多约 1 分钟，全部不通时保留默认对端并返回 1
+select_warp_peer() {
+  local domain="$endip" addrs=() addr port start=$SECONDS
+  endport=2408
+  # 默认对端测试两次，避免只是碰巧遇到一条坏连接
+  test_warp_peer "$domain" 2408 && return 0
+  test_warp_peer "$domain" 2408 && return 0
+  yellow "默认的 WARP 对端不通，正在尝试其他官方对端..."
+  curl -4sm5 -o /dev/null https://1.1.1.1/cdn-cgi/trace && addrs+=(162.159.192.1)
+  curl -6sm5 -o /dev/null 'https://[2606:4700:4700::1111]/cdn-cgi/trace' && addrs+=(2606:4700:d0::a29f:c001)
+  for port in 2408 4500 500 1701; do
+    for addr in "${addrs[@]}"; do
+      [ $((SECONDS - start)) -ge 55 ] && return 1
+      if test_warp_peer "$addr" "$port"; then
+        endip="$addr" endport="$port"
+        return 0
+      fi
+    done
+  done
+  return 1
 }
 
 # 检测 sing-box 正在使用的 WARP 连接：0 正常，1 不通，2 无法检测 (未启用分流或 Sing-box 未运行)
@@ -11894,10 +11944,21 @@ installsingbox() {
   
   detect_network_settings
   # 每台服务器使用独立的 WARP 账户，注册失败时才使用上面的公共账户
-  if warpwg; then
+  local warp_try warp_registered=""
+  for warp_try in 1 2 3; do
+    warpwg && warp_registered=1 && break
+    [ "$warp_try" -lt 3 ] && sleep 2
+  done
+  if [ -n "$warp_registered" ]; then
     green "已注册独立的 WARP 账户"
   else
     yellow "WARP 账户注册失败，暂时使用公共账户，可稍后在 WARP WireGuard 设置中更换"
+  fi
+  green "正在检测内置 WARP 出口 (最多约 1 分钟)..."
+  if select_warp_peer; then
+    green "内置 WARP 出口可用，对端：$endip 端口 $endport"
+  else
+    yellow "内置 WARP 出口暂时不通，不影响其他功能；设置 WARP 分流后会自动检测并重试"
   fi
   inssbjsonser
   sbservice
