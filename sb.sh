@@ -1944,15 +1944,77 @@ EOF
 }
 
 # --- Service Management (Systemd & OpenRC) ---
+# supervise-daemon 负责崩溃重启；日志交给 syslog，由系统限制大小
+write_sb_openrc() {
+  cat > /etc/init.d/sing-box <<EOF
+#!/sbin/openrc-run
+description="sing-box service"
+supervisor=supervise-daemon
+command="$SBFOLDER/sing-box"
+command_args="run -c $SBFOLDER/config.json -C $SBFOLDER/conf/"
+respawn_delay=10
+respawn_max=0
+rc_ulimit="-n 1048576"
+output_logger="logger -t sing-box"
+error_logger="logger -t sing-box"
+depend() {
+  use net
+  after firewall
+}
+EOF
+  chmod +x /etc/init.d/sing-box
+}
+
+# 反复崩溃时 OpenRC 仍显示 started，因此还要确认 sing-box 进程存在
+sb_openrc_status() {
+  rc-service sing-box status >/dev/null 2>&1 && pgrep -f "$SBFOLDER/sing-box run " >/dev/null && echo started
+}
+
+write_argo_openrc() {
+  cat > /etc/init.d/argo <<EOF
+#!/sbin/openrc-run
+description="argo service"
+supervisor=supervise-daemon
+command="$SBFOLDER/cloudflared"
+command_args="tunnel --no-autoupdate --edge-ip-version auto --protocol http2 run --token $1"
+respawn_delay=5
+respawn_max=0
+output_logger="logger -t argo"
+error_logger="logger -t argo"
+depend() {
+  need net
+}
+EOF
+  chmod 700 /etc/init.d/argo
+}
+
+# 打开脚本时调用：把 Alpine 上没有守护的旧服务换成新写法，原本停止的服务保持停止
+sync_openrc_services() {
+  command -v apk >/dev/null 2>&1 || return
+  local name running token
+  for name in sing-box argo; do
+    [ -f "/etc/init.d/$name" ] || continue
+    grep -q '^supervisor=supervise-daemon' "/etc/init.d/$name" && continue
+    if [ "$name" = argo ]; then
+      token=$(cat "$SBFOLDER/sbargotoken.log" 2>/dev/null)
+      [ -n "$token" ] || continue
+    fi
+    running=""
+    rc-service "$name" status >/dev/null 2>&1 && running=1
+    # 必须用旧的服务文件停止，换掉之后就找不到旧进程了
+    rc-service "$name" stop >/dev/null 2>&1
+    if [ "$name" = argo ]; then
+      write_argo_openrc "$token"
+    else
+      write_sb_openrc
+    fi
+    [ -n "$running" ] && rc-service "$name" start >/dev/null 2>&1
+  done
+}
+
 sbservice() {
   if command -v apk >/dev/null 2>&1; then
-    echo '#!/sbin/openrc-run
-description="sing-box service"
-command="/var/Sing-Box-DuolaD/sing-box"
-command_args="run -c /var/Sing-Box-DuolaD/config.json -C /var/Sing-Box-DuolaD/conf/"
-command_background=true
-pidfile="/var/run/sing-box.pid"' > /etc/init.d/sing-box
-    chmod +x /etc/init.d/sing-box
+    write_sb_openrc
     rc-update add sing-box default
     rc-service sing-box start
   else
@@ -1982,7 +2044,7 @@ EOF
 # --- IP Management ---
 ipuuid() {
   if command -v apk >/dev/null 2>&1; then
-    status_cmd="rc-service sing-box status"
+    status_cmd="sb_openrc_status"
     status_pattern="started"
   else
     status_cmd="systemctl is-active sing-box"
@@ -4418,20 +4480,9 @@ EOF
         systemctl enable argo >/dev/null 2>&1
         systemctl start argo >/dev/null 2>&1
       elif command -v rc-service >/dev/null 2>&1; then
-        cat > /etc/init.d/argo <<EOF
-#!/sbin/openrc-run
-description="argo service"
-command="$SBFOLDER/cloudflared tunnel"
-command_args="--no-autoupdate --edge-ip-version auto --protocol http2 run --token ${argotoken}"
-pidfile="/run/argo.pid"
-command_background="yes"
-depend() {
-  need net
-}
-EOF
-        chmod +x /etc/init.d/argo >/dev/null 2>&1
+        write_argo_openrc "$argotoken"
         rc-update add argo default >/dev/null 2>&1
-        rc-service argo start >/dev/null 2>&1
+        rc-service argo restart >/dev/null 2>&1
       fi
     fi
     echo "${argoym}" > "$SBFOLDER/sbargoym.log"
@@ -10538,13 +10589,26 @@ follow_log() {
   echo
 }
 
+# Alpine：显示 syslog 中某个服务的日志，没有记录时返回 1
+follow_syslog() {
+  local log=/var/log/messages lines
+  lines=$(cat "$log.0" "$log" 2>/dev/null | grep -a " $1: " | tail -n 50)
+  [ -n "$lines" ] || return 1
+  echo "$lines"
+  follow_log syslog_tail "$log" "$1"
+}
+
+syslog_tail() { tail -n 0 -F "$1" 2>/dev/null | grep -a --line-buffered " $2: "; }
+
 show_log() {
   local kind="$1" port="$2"
   case "$kind" in
     singbox)
       if command -v apk >/dev/null 2>&1; then
-        yellow "Alpine 上的 Sing-box 服务没有保存运行日志，以下是配置检查结果："
-        "$SBFOLDER/sing-box" check -c "$SBFOLDER/config.json" -C "$SBFOLDER/conf/" && green "配置正常"
+        if ! follow_syslog sing-box; then
+          yellow "系统日志里没有 Sing-box 的记录，以下是配置检查结果："
+          "$SBFOLDER/sing-box" check -c "$SBFOLDER/config.json" -C "$SBFOLDER/conf/" && green "配置正常"
+        fi
       else
         follow_log journalctl -u sing-box.service -o cat -n 50 -f
       fi
@@ -10572,7 +10636,13 @@ show_log() {
       fi
       follow_log tail -n 50 -F "$SBFOLDER/argo.log"
       ;;
-    argo) follow_log journalctl -u argo --no-hostname -n 50 -f ;;
+    argo)
+      if [ -f /etc/init.d/argo ]; then
+        follow_syslog argo || yellow "系统日志里没有 Argo 固定隧道的记录"
+      else
+        follow_log journalctl -u argo --no-hostname -n 50 -f
+      fi
+      ;;
   esac
 }
 
@@ -10599,7 +10669,7 @@ sblog() {
     if argo_temp_installed; then
       kinds+=(argotemp); ports+=(""); names+=("Argo 临时隧道")
     fi
-    if [ -f /etc/systemd/system/argo.service ]; then
+    if [ -f /etc/systemd/system/argo.service ] || [ -f /etc/init.d/argo ]; then
       kinds+=(argo); ports+=(""); names+=("Argo 固定隧道")
     fi
 
@@ -11829,7 +11899,7 @@ sb() {
   fi
   
   if command -v apk >/dev/null 2>&1; then
-    status_cmd="rc-service sing-box status"
+    status_cmd="sb_openrc_status"
     status_pattern="started"
   else
     status_cmd="systemctl is-active sing-box"
@@ -11874,6 +11944,7 @@ sb() {
 
 # Start the script TUI
 if [ -f "$SBFOLDER/sb.json" ]; then
+  sync_openrc_services
   dedupe_outbounds
   migrate_proxy_instances
   sync_health_service
