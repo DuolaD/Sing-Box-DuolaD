@@ -2128,12 +2128,46 @@ strip_json_comments() {
   fi
 }
 
+# 内置 WARP 出口的检测接口：仅监听本机，供 sb-health 检测 sing-box 正在使用的那条 WARP 连接
+WARP_HEALTH_CONF="$SBFOLDER/conf/warp-health.json"
+
+# 是否有分流规则实际经过内置 WARP 出口 (占位域名 DuolaD 不算)
+warp_out_in_use() {
+  jq -e '
+    any(.endpoints[]?; .tag == "warp-out" and .type == "wireguard")
+    and any(.route.rules[]?; .outbound == "warp-out"
+      and ([.domain_suffix, .domain, .rule_set, .geosite, .geoip, .ip_cidr] | flatten | any(. != null and . != "DuolaD")))
+  ' <<< "$1" >/dev/null 2>&1
+}
+
+# 输出检测接口的配置；未使用 WARP 出口、内核不支持或用户已自行配置 clash_api 时不输出
+warp_health_config() {
+  warp_out_in_use "$1" || return
+  jq -e '.experimental.clash_api != null' <<< "$1" >/dev/null 2>&1 && return
+  "$SBFOLDER/sing-box" version 2>/dev/null | grep -q with_clash_api || return
+  # 沿用原有端口与密钥，除非端口已分配给某个协议
+  local port=$(jq -r '.experimental.clash_api.external_controller // empty' "$WARP_HEALTH_CONF" 2>/dev/null | sed 's/.*://')
+  local secret=$(jq -r '.experimental.clash_api.secret // empty' "$WARP_HEALTH_CONF" 2>/dev/null)
+  if [ -z "$port" ] || [ -z "$secret" ] || jq -e --argjson p "$port" 'any(.inbounds[]?; .listen_port == $p)' <<< "$1" >/dev/null 2>&1; then
+    secret=$(openssl rand -hex 16)
+    while true; do
+      port=$(shuf -i 20000-32000 -n 1)
+      ss -tnl 2>/dev/null | awk '{print $4}' | grep -q ":$port\$" && continue
+      jq -e --argjson p "$port" 'any(.inbounds[]?; .listen_port == $p)' <<< "$1" >/dev/null 2>&1 || break
+    done
+  fi
+  jq -n --arg addr "127.0.0.1:$port" --arg secret "$secret" \
+    '{experimental: {clash_api: {external_controller: $addr, secret: $secret}}}'
+}
+
 sync_configs_from_sb_json() {
   if [ -f "$SBFOLDER/sb.json" ]; then
     local clean_json=$(sed 's|^\s*//.*||g; s|[ \t]\+//.*||g' "$SBFOLDER/sb.json")
     if [[ -n "$clean_json" ]]; then
       mkdir -p "$SBFOLDER/conf"
+      local warp_health_json=$(warp_health_config "$clean_json")
       rm -f "$SBFOLDER/conf"/*.json
+      [ -n "$warp_health_json" ] && (umask 077; echo "$warp_health_json" > "$WARP_HEALTH_CONF")
       
       local num_inbounds=$(echo "$clean_json" | jq '.inbounds | length' 2>/dev/null)
       if [[ -n "$num_inbounds" && "$num_inbounds" -gt 0 ]]; then
@@ -5537,6 +5571,10 @@ changewg() {
   green "IPV6地址：$wgipv6"
   green "Reserved值：$wgres"
   green "对端IP：$wgip:$wgpo"
+  if [ -f "$WARP_HEALTH_CONF" ]; then
+    get_proxy_state warp-out warp-out
+    echo -e "${green}当前连接状态：${plain}$PROXY_STATE"
+  fi
   echo
   yellow "1: 更换注册 WARP-WireGuard 账户"
   yellow "2: 更换 WARP-WireGuard 对端 IP 与端口 (不建议随意改动)"
@@ -7490,9 +7528,10 @@ migrate_proxy_instances() {
   done 3< "$WARP_INST_FILE"
 }
 
-# --- 本地代理实例的健康检查 (sb-health 服务) ---
+# --- 本地代理实例与内置 WARP 出口的健康检查 (sb-health 服务) ---
 # 每分钟通过每个实例实际访问一次网络，连续失败才重启该实例；服务器本身断网时只记录，不重启
-# 状态文件 proxy_health/<端口>: 状态(ok|bad|offline)|连续失败次数|已重启次数|本状态开始时间
+# 内置 WARP 出口每半分钟检测一次。它运行在 sing-box 内部，只能重启 sing-box 来重建连接，因此会限制重启频率
+# 状态文件 proxy_health/<端口|warp-out>: 状态(ok|bad|offline)|连续失败次数|已重启次数|本状态开始时间
 HEALTH_DIR="$SBFOLDER/proxy_health"
 HEALTH_LOG="$SBFOLDER/proxy_health.log"
 
@@ -7502,14 +7541,64 @@ health_script() {
 # 由 Sing-Box 脚本自动生成，请勿手动修改
 base="$1"
 conf="$base/warp_instances.conf" dir="$base/proxy_health" log="$base/proxy_health.log"
+warp_conf="$base/conf/warp-health.json"
+umask 077
 mkdir -p "$dir"
 
 event() { echo "$(date '+%m-%d %H:%M') [$1] $2" >> "$log"; }
 
 # 使用 IP 直接访问，避免把 DNS 故障误判为代理故障；两个目标都失败才算不通
 probe() {
+  if [ "$1" = warp-out ]; then
+    probe_warp
+    return
+  fi
   curl -sm8 -o /dev/null -x "socks5://127.0.0.1:$1" https://1.1.1.1/cdn-cgi/trace ||
     curl -sm8 -o /dev/null -x "socks5://127.0.0.1:$1" https://8.8.8.8/
+}
+
+# 通过 sing-box 的本机接口检测正在使用的 WARP 连接；接口无响应 (如 sing-box 已停止) 时返回 2，不作判断
+probe_warp() {
+  local addr secret url code
+  addr=$(jq -r '.experimental.clash_api.external_controller // empty' "$warp_conf" 2>/dev/null)
+  secret=$(jq -r '.experimental.clash_api.secret // empty' "$warp_conf" 2>/dev/null)
+  [ -n "$addr" ] || return 2
+  for url in https://1.1.1.1/cdn-cgi/trace https://8.8.8.8/; do
+    code=$(curl -sm8 --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $secret" \
+      "http://$addr/proxies/warp-out/delay?timeout=5000&url=$url")
+    case "$code" in
+      200) return 0 ;;
+      503|504) ;;
+      *) return 2 ;;
+    esac
+  done
+  return 1
+}
+
+# 依次更换 WARP 官方对端的端口；用户自定义的对端或端口保持不变
+rotate_warp_port() {
+  local addr port next f
+  read -r addr port < <(jq -r '.endpoints[]? | select(.tag == "warp-out") | "\(.peers[0].address) \(.peers[0].port)"' "$base/config.json" 2>/dev/null)
+  case "$addr" in
+    engage.cloudflareclient.com|162.159.192.*|162.159.193.*|2606:4700:d0::*) ;;
+    *) return ;;
+  esac
+  case "$port" in
+    2408) next=4500 ;;
+    4500) next=500 ;;
+    500) next=1701 ;;
+    1701) next=2408 ;;
+    *) return ;;
+  esac
+  for f in config.json config10.json config11.json sb.json; do
+    [ -f "$base/$f" ] || continue
+    if jq --argjson p "$next" '(.endpoints[]? | select(.tag == "warp-out") | .peers[0].port) = $p' "$base/$f" > "$base/$f.tmp" 2>/dev/null; then
+      mv -f "$base/$f.tmp" "$base/$f"
+    else
+      rm -f "$base/$f.tmp"
+    fi
+  done
+  event "$1" "对端端口已由 $port 改为 $next"
 }
 
 server_online() {
@@ -7518,7 +7607,13 @@ server_online() {
 }
 
 restart_instance() {
-  if [ "$2" = "warp-cli" ]; then
+  if [ "$2" = "warp-out" ]; then
+    if [ -f /etc/init.d/sing-box ]; then
+      rc-service sing-box restart
+    else
+      systemctl restart sing-box
+    fi
+  elif [ "$2" = "warp-cli" ]; then
     systemctl restart warp-svc
   elif [ -f "/etc/systemd/system/sb-proxy-$1.service" ]; then
     systemctl restart "sb-proxy-$1"
@@ -7530,12 +7625,15 @@ restart_instance() {
 }
 
 check_instance() {
-  local port="$1" type="$2" tag="$3" now state="" fails restarts since need
+  local port="$1" type="$2" tag="$3" now state="" fails restarts since need result
   now=$(date +%s)
   [ -f "$dir/$port" ] && IFS='|' read -r state fails restarts since < "$dir/$port"
   state=${state:-ok} fails=${fails:-0} restarts=${restarts:-0} since=${since:-$now}
 
-  if probe "$port"; then
+  probe "$port"
+  result=$?
+  [ "$result" = 2 ] && [ "$type" = warp-out ] && return
+  if [ "$result" = 0 ]; then
     now=$(date +%s)
     if [ "$state" != ok ]; then
       event "$tag" "已恢复连接，中断约 $(((now - since + 59) / 60)) 分钟"
@@ -7554,6 +7652,10 @@ check_instance() {
     # 连续 3 次不通就重启；重启 3 次仍未恢复则放慢到每 10 次一次
     need=3
     [ "$restarts" -ge 3 ] && need=10
+    # 重启 sing-box 会中断所有连接：WARP 出口重启 3 次仍未恢复后，约 20 分钟才再试一次
+    [ "$type" = warp-out ] && [ "$restarts" -ge 3 ] && need=30
+    # 前两次只换一条新连接，仍不通再换对端端口
+    [ "$type" = warp-out ] && [ "$fails" -ge "$need" ] && [ "$restarts" -ge 2 ] && rotate_warp_port "$tag"
     if [ "$fails" -ge "$need" ] && restart_instance "$port" "$type"; then
       fails=0 restarts=$((restarts + 1))
       event "$tag" "连续 $need 次不通，已自动重启 (第 $restarts 次)"
@@ -7561,22 +7663,34 @@ check_instance() {
   fi
 
   # 检测期间实例可能已被删除
-  grep -q "^$port|" "$conf" 2>/dev/null || return
+  if [ "$type" = warp-out ]; then
+    [ -f "$warp_conf" ] || return
+  else
+    grep -q "^$port|" "$conf" 2>/dev/null || return
+  fi
   echo "$state|$fails|$restarts|$since" > "$dir/$port.tmp" && mv -f "$dir/$port.tmp" "$dir/$port"
 }
 
 # 开机后先给代理留出连接时间
 [ "$(cut -d. -f1 /proc/uptime)" -lt 60 ] && sleep 30
+tick=0
 while true; do
-  while IFS='|' read -r port type _ tag _; do
-    [ -n "$port" ] && check_instance "$port" "$type" "$tag" &
-  done < "$conf"
+  [ -f "$warp_conf" ] && check_instance warp-out warp-out "内置 WARP 出口" &
+  if [ $((tick++ % 2)) = 0 ] && [ -f "$conf" ]; then
+    while IFS='|' read -r port type _ tag _; do
+      [ -n "$port" ] && check_instance "$port" "$type" "$tag" &
+    done < "$conf"
+  fi
   wait
   for f in "$dir"/*; do
+    if [ "${f##*/}" = warp-out ]; then
+      [ -f "$warp_conf" ] || rm -f "$f"
+      continue
+    fi
     [ -f "$f" ] && ! grep -q "^${f##*/}|" "$conf" && rm -f "$f"
   done
   [ "$(wc -l < "$log" 2>/dev/null || echo 0)" -gt 300 ] && tail -n 200 "$log" > "$log.tmp" && mv -f "$log.tmp" "$log"
-  sleep 60
+  sleep 30
 done
 EOF
 }
@@ -7595,9 +7709,9 @@ remove_health_service() {
   rm -rf "$HEALTH_DIR" "$HEALTH_LOG" "$SBFOLDER/proxy_health.sh"
 }
 
-# 有本地代理实例时确保健康检查正在运行，没有时移除；脚本更新后会自动换上新版检查程序
+# 有本地代理实例或使用内置 WARP 出口时确保健康检查正在运行，都没有时移除；脚本更新后会自动换上新版检查程序
 sync_health_service() {
-  if [ ! -s "$WARP_INST_FILE" ]; then
+  if [ ! -s "$WARP_INST_FILE" ] && [ ! -f "$WARP_HEALTH_CONF" ]; then
     remove_health_service
     return
   fi
@@ -7644,7 +7758,16 @@ EOF
   fi
 }
 
-# 读取本地代理实例的真实状态，写入 PROXY_STATE (含颜色) 与 PROXY_BAD (1 为异常)
+# 旧版本升级后，为已在使用的内置 WARP 出口补上检测接口 (需要重启一次 sing-box)
+migrate_warp_health() {
+  [ -f "$WARP_HEALTH_CONF" ] && return
+  systemctl is-active --quiet sing-box 2>/dev/null || rc-service sing-box status >/dev/null 2>&1 || return
+  [ -n "$(warp_health_config "$(strip_json_comments "$SBFOLDER/sb.json")")" ] || return
+  yellow "正在为内置 WARP 出口启用断线检测，需要重启一次 Sing-box..."
+  restartsb
+}
+
+# 读取本地代理实例或内置 WARP 出口 (warp-out) 的真实状态，写入 PROXY_STATE (含颜色) 与 PROXY_BAD (1 为异常)
 get_proxy_state() {
   local port="$1" type="$2" running=1 state fails restarts since
   PROXY_BAD=1
@@ -8369,6 +8492,8 @@ restartsb() {
   fi
   # VMess-WS 的端口变更或协议被删除时，临时隧道需要同步更新
   sync_argo_temp
+  # 内置 WARP 出口的分流规则变更后，健康检查需要同步启用或移除
+  sync_health_service
 }
 
 stclre() {
@@ -10663,8 +10788,8 @@ sblog() {
       ports+=("$port")
       names+=("$type (端口 $port，$tag)  $PROXY_STATE")
     done < <(cat "$WARP_INST_FILE" 2>/dev/null)
-    if [ ${#kinds[@]} -gt 1 ]; then
-      kinds+=(health); ports+=(""); names+=("本地代理的断线与重连记录")
+    if [ ${#kinds[@]} -gt 1 ] || [ -f "$WARP_HEALTH_CONF" ]; then
+      kinds+=(health); ports+=(""); names+=("本地代理与内置 WARP 出口的断线与重连记录")
     fi
     if argo_temp_installed; then
       kinds+=(argotemp); ports+=(""); names+=("Argo 临时隧道")
@@ -11947,6 +12072,7 @@ if [ -f "$SBFOLDER/sb.json" ]; then
   sync_openrc_services
   dedupe_outbounds
   migrate_proxy_instances
+  migrate_warp_health
   sync_health_service
   sync_argo_temp
 fi
