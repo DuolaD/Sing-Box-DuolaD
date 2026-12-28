@@ -34,6 +34,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.TAG_NAME }}
+          fetch-depth: 0
 
       - name: Update Version in sb.sh
         run: |
@@ -47,3 +48,27 @@ jobs:
         run: |
           gh release upload "${TAG_NAME}" sb.sh --clobber
 
+      - name: Generate release notes if empty
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BODY=$(gh release view "${TAG_NAME}" --json body --jq '.body')
+          if [ -n "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+            echo "Release notes already written, leaving them unchanged."
+            exit 0
+          fi
+
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          if PREV=$(git describe --tags --abbrev=0 "refs/tags/${TAG_NAME}^" 2>/dev/null); then
+            echo "Collecting commits from $PREV to $TAG_NAME"
+            git log --reverse --no-merges --format='- %s' "refs/tags/${PREV}..refs/tags/${TAG_NAME}" > "$NOTES"
+          else
+            echo "First Release." > "$NOTES"
+          fi
+
+          if [ ! -s "$NOTES" ]; then
+            echo "No commits found, leaving release notes empty."
+            exit 0
+          fi
+          cat "$NOTES"
+          gh release edit "${TAG_NAME}" --notes-file "$NOTES"
