@@ -10628,26 +10628,45 @@ uncronsb() {
   rm /tmp/crontab.tmp
 }
 
+# 下载指定版本的正式脚本：优先 Release 附件，其次同名 tag 的源码（需补写版本号）
+download_release_script() {
+  local ver="$1" out="$2" url
+  [[ -z "$ver" || "$ver" == "null" || "$ver" == "DuolaD_DEV" ]] && return 1
+  for url in \
+    "https://github.com/DuolaD/Sing-Box-DuolaD/releases/download/${ver}/sb.sh" \
+    "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/${ver}/sb.sh"; do
+    rm -f "$out"
+    if curl -fsSL --retry 2 "$url" -o "$out" 2>/dev/null && grep -q "sing-box" "$out" 2>/dev/null; then
+      sed -i "s/^SCRIPT_VERSION=\".*\"/SCRIPT_VERSION=\"${ver}\"/" "$out" && return 0
+    fi
+  done
+  rm -f "$out"
+  return 1
+}
+
 lnsb() {
-  rm -rf "$SCRIPT_SHORTCUT"
   if [[ -f "$0" && -s "$0" && "$0" != /dev/fd/* && "$0" != /proc/* && "$0" != "bash" && "$0" != "-bash" && "$0" != "sh" && "$0" != "-sh" ]]; then
-    cp -f "$0" "$SCRIPT_SHORTCUT" 2>/dev/null
+    if [[ ! "$0" -ef "$SCRIPT_SHORTCUT" ]]; then
+      rm -rf "$SCRIPT_SHORTCUT"
+      cp -f "$0" "$SCRIPT_SHORTCUT" 2>/dev/null
+    fi
   else
-    [[ -z "$latestV" ]] && get_script_release_info
+    # 快捷命令与当前运行的脚本保持同一版本：开发版取 main，正式版取对应 Release
     local tmp_sc="/tmp/sb_sc.sh"
     rm -f "$tmp_sc"
-    if [[ -n "$latestV" && "$latestV" != "$SCRIPT_VERSION" && "$latestV" != "null" ]]; then
-      curl -fsSL --retry 2 "https://github.com/DuolaD/Sing-Box-DuolaD/releases/download/${latestV}/sb.sh" -o "$tmp_sc" 2>/dev/null || \
-      curl -fsSL --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/${latestV}/sb.sh" -o "$tmp_sc" 2>/dev/null
-    fi
-    if [[ ! -s "$tmp_sc" ]] || ! grep -q "sing-box" "$tmp_sc" 2>/dev/null; then
+    if [[ "$SCRIPT_VERSION" == "DuolaD_DEV" ]]; then
       curl -fsSL --retry 2 "$SCRIPT_URL" -o "$tmp_sc" 2>/dev/null || \
       wget -qO "$tmp_sc" "$SCRIPT_URL" 2>/dev/null
+    else
+      download_release_script "$SCRIPT_VERSION" "$tmp_sc"
     fi
     if [[ -s "$tmp_sc" ]] && grep -q "sing-box" "$tmp_sc" 2>/dev/null; then
+      rm -rf "$SCRIPT_SHORTCUT"
       cp -f "$tmp_sc" "$SCRIPT_SHORTCUT" 2>/dev/null
-      rm -f "$tmp_sc"
+    else
+      red "快捷命令 sb 的脚本下载失败，请检查网络后重新运行安装命令"
     fi
+    rm -f "$tmp_sc"
   fi
   chmod +x "$SCRIPT_SHORTCUT" 2>/dev/null
 }
@@ -10681,12 +10700,7 @@ upscript() {
   fi
 
   local tmp_script="/tmp/sb_new.sh"
-  rm -f "$tmp_script"
-  curl -fL -o "$tmp_script" -# --retry 2 "https://github.com/DuolaD/Sing-Box-DuolaD/releases/download/${latestV}/sb.sh" 2>/dev/null || \
-  curl -fL -o "$tmp_script" -# --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/${latestV}/sb.sh" 2>/dev/null || \
-  curl -fL -o "$tmp_script" -# --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/main/sb.sh" 2>/dev/null
-
-  if [[ -s "$tmp_script" ]] && grep -q "sing-box" "$tmp_script"; then
+  if download_release_script "$latestV" "$tmp_script"; then
     cp -f "$tmp_script" "$0" 2>/dev/null
     cp -f "$tmp_script" "$SCRIPT_SHORTCUT" 2>/dev/null
     chmod +x "$SCRIPT_SHORTCUT" "$0" 2>/dev/null
@@ -10695,7 +10709,7 @@ upscript() {
     green "Sing-box 安装脚本成功升级至：$latestV" && sleep 3 && exec bash "$SCRIPT_SHORTCUT"
   else
     rm -f "$tmp_script"
-    red "下载的新脚本损坏或无效，更新失败！" && sleep 3 && sb
+    red "新脚本下载失败或无效，已保留当前脚本，请稍后再试！" && sleep 3 && sb
   fi
 }
 
