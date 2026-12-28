@@ -1611,11 +1611,24 @@ repair_caddy_self_cert() {
   fi
 }
 
+# acme.sh 续期后执行的命令 (由 sh 运行，参数为 ip 或 domain)
+# cert.pem 可能已换成其他类型的证书，只有它与续期的证书属于同一域名或 IP 时才更新
+# 证书内容变了但 Caddyfile 没变，reload 不会生效，需要重启 Caddy
+cert_reload_cmd() {
+  local cmd='sb_san() { openssl x509 -noout -text -in "$1" 2>/dev/null | grep -A1 "Subject Alternative Name" | tail -n 1 | tr -d " " | tr "," "\n" | sort; }; '
+  cmd+='if [ ! -s @D/cert.pem ] || { ! cmp -s @D/cert.pem @D/self_cert.pem && [ "$(sb_san @D/cert.pem)" = "$(sb_san @D/@T_cert.pem)" ]; }; then '
+  cmd+='cp -f @D/@T_cert.pem @D/cert.pem; cp -f @D/@T_private.key @D/private.key; fi; '
+  cmd+='{ systemctl is-active --quiet caddy 2>/dev/null && systemctl restart caddy 2>/dev/null; } || { rc-service caddy status 2>/dev/null | grep -q started && rc-service caddy restart 2>/dev/null; } || true; '
+  cmd+='{ systemctl is-active --quiet sing-box 2>/dev/null && systemctl restart sing-box 2>/dev/null; } || { rc-service sing-box status 2>/dev/null | grep -q started && rc-service sing-box restart 2>/dev/null; } || true'
+  cmd="${cmd//@D//var/Sing-Box-DuolaD}"
+  printf '%s' "${cmd//@T/$1}"
+}
+
 # 修正旧版安装的证书续期：
 # 1. Caddy 自动占用 80 端口做跳转，acme.sh 续期时无法监听，需要让出端口
-# 2. 续期命令使用 reload，无法让 Caddy 换上新证书，需要改为重启
+# 2. 续期命令使用 reload，无法让 Caddy 换上新证书，还会覆盖其他类型的默认证书，需要更新
 migrate_cert_renewal() {
-  local conf old new free_port_80=false need_restart=false
+  local conf type old new free_port_80=false need_restart=false
   if [[ -f /usr/local/bin/caddy ]] && grep -q "reverse_proxy" /etc/caddy/Caddyfile 2>/dev/null && \
      ! grep -q "auto_https disable_redirects" /etc/caddy/Caddyfile; then
     write_caddyfile
@@ -1629,11 +1642,13 @@ migrate_cert_renewal() {
     # 申请时经 Caddy 的 80 端口转发，现在改回由 acme.sh 直接监听
     $free_port_80 && sed -i "/^Le_HTTPPort=/d" "$conf"
     old=$(sed -n "s/^Le_ReloadCmd='__ACME_BASE64__START_\(.*\)__ACME_BASE64__END_'$/\1/p" "$conf" | base64 -d 2>/dev/null)
-    new="${old//systemctl reload caddy/systemctl restart caddy}"
-    new="${new//rc-service caddy reload/rc-service caddy restart}"
+    type="domain"
+    grep -q "^Le_RealFullChainPath='/var/Sing-Box-DuolaD/ip_cert\.pem'" "$conf" && type="ip"
+    new=$(cert_reload_cmd "$type")
     [[ "$new" == "$old" ]] && continue
+    [[ "$old" == *"reload caddy"* ]] && need_restart=true
     new=$(printf '%s' "$new" | base64 | tr -d '\n')
-    sed -i "s|^Le_ReloadCmd=.*|Le_ReloadCmd='__ACME_BASE64__START_${new}__ACME_BASE64__END_'|" "$conf" && need_restart=true
+    sed -i "s|^Le_ReloadCmd=.*|Le_ReloadCmd='__ACME_BASE64__START_${new}__ACME_BASE64__END_'|" "$conf"
   done
   $need_restart || return 0
 
@@ -1872,13 +1887,10 @@ setup_caddy_cert() {
         --force
         
     if [[ $? -eq 0 ]]; then
-      # 证书内容变了但 Caddyfile 没变，reload 不会生效，需要重启 Caddy
-      local ip_reload_cmd="cp -f /var/Sing-Box-DuolaD/ip_cert.pem /var/Sing-Box-DuolaD/cert.pem 2>/dev/null; cp -f /var/Sing-Box-DuolaD/ip_private.key /var/Sing-Box-DuolaD/private.key 2>/dev/null; cp -f /var/Sing-Box-DuolaD/ip_cert.pem \"$SBFOLDER/cert.pem\" 2>/dev/null; cp -f /var/Sing-Box-DuolaD/ip_private.key \"$SBFOLDER/private.key\" 2>/dev/null; { systemctl is-active --quiet caddy 2>/dev/null && systemctl restart caddy 2>/dev/null; } || { rc-service caddy status 2>/dev/null | grep -q started && rc-service caddy restart 2>/dev/null; } || true; { systemctl is-active --quiet sing-box 2>/dev/null && systemctl restart sing-box 2>/dev/null; } || { rc-service sing-box status 2>/dev/null | grep -q started && rc-service sing-box restart 2>/dev/null; } || true"
-      
       ~/.acme.sh/acme.sh --installcert --force -d "$main_ip" \
           --key-file "/var/Sing-Box-DuolaD/ip_private.key" \
           --fullchain-file "/var/Sing-Box-DuolaD/ip_cert.pem" \
-          --reloadcmd "$ip_reload_cmd"
+          --reloadcmd "$(cert_reload_cmd ip)"
       chmod 600 /var/Sing-Box-DuolaD/ip_private.key
       chmod 644 /var/Sing-Box-DuolaD/ip_cert.pem
       cp -f /var/Sing-Box-DuolaD/ip_private.key /var/Sing-Box-DuolaD/private.key 2>/dev/null
@@ -1958,13 +1970,10 @@ setup_caddy_cert() {
     fi
 
     if [[ $issue_status -eq 0 ]]; then
-      # 证书内容变了但 Caddyfile 没变，reload 不会生效，需要重启 Caddy
-      local domain_reload_cmd="cp -f /var/Sing-Box-DuolaD/domain_cert.pem /var/Sing-Box-DuolaD/cert.pem 2>/dev/null; cp -f /var/Sing-Box-DuolaD/domain_private.key /var/Sing-Box-DuolaD/private.key 2>/dev/null; cp -f /var/Sing-Box-DuolaD/domain_cert.pem \"$SBFOLDER/cert.pem\" 2>/dev/null; cp -f /var/Sing-Box-DuolaD/domain_private.key \"$SBFOLDER/private.key\" 2>/dev/null; { systemctl is-active --quiet caddy 2>/dev/null && systemctl restart caddy 2>/dev/null; } || { rc-service caddy status 2>/dev/null | grep -q started && rc-service caddy restart 2>/dev/null; } || true; { systemctl is-active --quiet sing-box 2>/dev/null && systemctl restart sing-box 2>/dev/null; } || { rc-service sing-box status 2>/dev/null | grep -q started && rc-service sing-box restart 2>/dev/null; } || true"
-      
       ~/.acme.sh/acme.sh --installcert --force -d "$install_domain" \
           --key-file "/var/Sing-Box-DuolaD/domain_private.key" \
           --fullchain-file "/var/Sing-Box-DuolaD/domain_cert.pem" \
-          --reloadcmd "$domain_reload_cmd"
+          --reloadcmd "$(cert_reload_cmd domain)"
       chmod 600 /var/Sing-Box-DuolaD/domain_private.key
       chmod 644 /var/Sing-Box-DuolaD/domain_cert.pem
       cp -f /var/Sing-Box-DuolaD/domain_private.key /var/Sing-Box-DuolaD/private.key 2>/dev/null
