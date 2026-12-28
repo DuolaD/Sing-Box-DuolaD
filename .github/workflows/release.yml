@@ -17,9 +17,6 @@ jobs:
   release-script:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Determine Release Tag
         id: get_tag
         run: |
@@ -32,6 +29,11 @@ jobs:
           fi
           echo "TAG_NAME=$TAG" >> $GITHUB_ENV
           echo "Processing for release tag: $TAG"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG_NAME }}
 
       - name: Update Version in sb.sh
         run: |
