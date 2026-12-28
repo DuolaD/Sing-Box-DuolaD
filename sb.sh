@@ -10637,11 +10637,11 @@ lnsb() {
     local tmp_sc="/tmp/sb_sc.sh"
     rm -f "$tmp_sc"
     if [[ -n "$latestV" && "$latestV" != "$SCRIPT_VERSION" && "$latestV" != "null" ]]; then
-      curl -sSL --retry 2 "https://github.com/DuolaD/Sing-Box-DuolaD/releases/download/${latestV}/sb.sh" -o "$tmp_sc" 2>/dev/null || \
-      curl -sSL --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/${latestV}/sb.sh" -o "$tmp_sc" 2>/dev/null
+      curl -fsSL --retry 2 "https://github.com/DuolaD/Sing-Box-DuolaD/releases/download/${latestV}/sb.sh" -o "$tmp_sc" 2>/dev/null || \
+      curl -fsSL --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/${latestV}/sb.sh" -o "$tmp_sc" 2>/dev/null
     fi
     if [[ ! -s "$tmp_sc" ]] || ! grep -q "sing-box" "$tmp_sc" 2>/dev/null; then
-      curl -sSL --retry 2 "$SCRIPT_URL" -o "$tmp_sc" 2>/dev/null || \
+      curl -fsSL --retry 2 "$SCRIPT_URL" -o "$tmp_sc" 2>/dev/null || \
       wget -qO "$tmp_sc" "$SCRIPT_URL" 2>/dev/null
     fi
     if [[ -s "$tmp_sc" ]] && grep -q "sing-box" "$tmp_sc" 2>/dev/null; then
@@ -10681,9 +10681,10 @@ upscript() {
   fi
 
   local tmp_script="/tmp/sb_new.sh"
-  curl -L -o "$tmp_script" -# --retry 2 "https://github.com/DuolaD/Sing-Box-DuolaD/releases/download/${latestV}/sb.sh" 2>/dev/null || \
-  curl -L -o "$tmp_script" -# --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/${latestV}/sb.sh" 2>/dev/null || \
-  curl -L -o "$tmp_script" -# --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/main/sb.sh" 2>/dev/null
+  rm -f "$tmp_script"
+  curl -fL -o "$tmp_script" -# --retry 2 "https://github.com/DuolaD/Sing-Box-DuolaD/releases/download/${latestV}/sb.sh" 2>/dev/null || \
+  curl -fL -o "$tmp_script" -# --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/${latestV}/sb.sh" 2>/dev/null || \
+  curl -fL -o "$tmp_script" -# --retry 2 "https://raw.githubusercontent.com/DuolaD/Sing-Box-DuolaD/main/sb.sh" 2>/dev/null
 
   if [[ -s "$tmp_script" ]] && grep -q "sing-box" "$tmp_script"; then
     cp -f "$tmp_script" "$0" 2>/dev/null
