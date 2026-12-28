@@ -2424,7 +2424,7 @@ resvmess() {
       red "🚀【 vmess-ws(tls)+Argo-$ip_tag 】临时节点信息如下 (可选择3-8-3，自定义CDN优选地址)：" && sleep 2
       echo
       echo "分享链接【v2rayn、v2rayng、nekobox、小火箭shadowrocket】"
-      local argo_domain=$(grep -a -o -E '[a-zA-Z0-9.-]+\.trycloudflare\.com' "$SBFOLDER/argo.log" 2>/dev/null | head -n 1)
+      local argo_domain=$(argo_temp_domain)
       local vm_argo_temp_link="vmess://$(echo '{"add":"'$vmadd_argo'","aid":"0","host":"'$argo_domain'","id":"'$uuid_vm_ws'","net":"ws","path":"'$uuid_vm_ws'","port":"443","ps":"'vm-argo-$hostname-$ip_tag'","tls":"tls","sni":"'$argo_domain'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
       echo -e "${yellow}$vm_argo_temp_link${plain}"
       echo
@@ -3890,7 +3890,7 @@ $cl_tls_caddy
     fi
     
     if ps -ef 2>/dev/null | grep -q "[l]ocalhost:$port_vm_ws"; then
-      local argo_domain=$(grep -a -o -E '[a-zA-Z0-9.-]+\.trycloudflare\.com' "$SBFOLDER/argo.log" 2>/dev/null | head -n 1)
+      local argo_domain=$(argo_temp_domain)
       local argo_temp_extra=$(jq -n --arg uuid "$uuid_vm_ws" --arg host "$argo_domain" --arg path "$argo_path" \
         '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "ws", path: $path, headers: {Host: $host}}, tls: {enabled: true, server_name: $host, insecure: false, utls: {enabled: true, fingerprint: "chrome"}}}')
       add_sb_outbound "vmess-tls-argo临时-$hostname" "vmess" "$vmadd_argo" "443" "$argo_temp_extra"
@@ -4170,13 +4170,180 @@ clash_sb_share() {
 
 # --- Cloudflare Argo Tunnels ---
 cloudflaredargo() {
-  if [ ! -e "$SBFOLDER/cloudflared" ]; then
-    case $(uname -m) in
-      aarch64) cpu=arm64;;
-      x86_64) cpu=amd64;;
-    esac
-    curl -L -o "$SBFOLDER/cloudflared" -# --retry 2 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cpu"
-    chmod +x "$SBFOLDER/cloudflared"
+  [ -x "$SBFOLDER/cloudflared" ] && return 0
+  local cpu
+  case $(uname -m) in
+    aarch64) cpu=arm64;;
+    x86_64) cpu=amd64;;
+    *) red "不支持的架构：$(uname -m)"; return 1;;
+  esac
+  if curl -fL -o "$SBFOLDER/cloudflared.tmp" -# --retry 2 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cpu"; then
+    chmod +x "$SBFOLDER/cloudflared.tmp" && mv -f "$SBFOLDER/cloudflared.tmp" "$SBFOLDER/cloudflared" && return 0
+  fi
+  rm -f "$SBFOLDER/cloudflared.tmp"
+  red "cloudflared 下载失败，请检查网络后重试。"
+  return 1
+}
+
+# 当前临时隧道域名。申请失败的日志里会出现 api.trycloudflare.com，需排除
+argo_temp_domain() {
+  grep -a -o -E '[a-zA-Z0-9.-]+\.trycloudflare\.com' "$SBFOLDER/argo.log" 2>/dev/null | grep -v '^api\.' | head -n 1
+}
+
+# --- Argo 临时隧道的守护服务 (argo-temp) ---
+# 临时隧道每次启动都会换新域名，因此重启后要同时刷新分享链接与订阅文件
+argo_temp_script() {
+  cat <<EOF
+#!/bin/bash
+# 由 Sing-Box 脚本自动生成，请勿手动修改
+base="$SBFOLDER" port="$1" sb="$SCRIPT_SHORTCUT"
+EOF
+  cat <<'EOF'
+log="$base/argo.log" last="$base/argo_temp_domain"
+tunnel="$base/cloudflared tunnel --url http://localhost:$port"
+export TERM="${TERM:-dumb}"
+trap 'kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
+pause() { sleep "$1" & wait $!; }
+
+# 旧版脚本启动的隧道仍在运行时先不接手，避免现有域名立即失效
+while pgrep -f "$tunnel " >/dev/null; do pause 10; done
+
+: > "$log"
+$tunnel --edge-ip-version auto --no-autoupdate --protocol http2 >> "$log" 2>&1 &
+pid=$!
+domain=""
+for ((i = 0; i < 30; i++)); do
+  domain=$(grep -a -o -E '[a-zA-Z0-9.-]+\.trycloudflare\.com' "$log" | grep -v '^api\.' | head -n 1)
+  [ -n "$domain" ] && break
+  kill -0 $pid 2>/dev/null || break
+  pause 2
+done
+if [ -z "$domain" ]; then
+  # 申请过于频繁会被 Cloudflare 限流，多等一会再重试
+  grep -q '429' "$log" && pause 120
+  kill $pid 2>/dev/null
+  exit 1
+fi
+
+if [ -f "$last" ] && [ "$(cat "$last")" != "$domain" ]; then
+  echo "临时域名已变更为 $domain，正在刷新分享链接与订阅文件"
+  printf '9\n1\n' | timeout 180 bash "$sb" >/dev/null 2>&1 &
+  wait $!
+fi
+echo "$domain" > "$last"
+
+# 进程退出，或 Cloudflare 连续 5 分钟返回 530 (隧道已失效) 时退出，由服务管理器重新拉起
+bad=0
+while kill -0 $pid 2>/dev/null; do
+  sleep 60 &
+  wait -n $pid $!
+  kill -0 $pid 2>/dev/null || break
+  if [ "$(curl -sm10 -o /dev/null -w '%{http_code}' "https://$domain/")" = 530 ]; then
+    bad=$((bad + 1))
+  else
+    bad=0
+  fi
+  [ $bad -ge 5 ] && echo "隧道已失效，重新申请" && break
+done
+kill $(jobs -p) 2>/dev/null
+exit 1
+EOF
+}
+
+argo_temp_installed() {
+  [ -f /etc/systemd/system/argo-temp.service ] || [ -f /etc/init.d/argo-temp ]
+}
+
+# 用法: install_argo_temp <vmess-ws 监听端口>
+install_argo_temp() {
+  local script="$SBFOLDER/argo_temp.sh"
+  argo_temp_script "$1" > "$script"
+  chmod 700 "$script"
+  if command -v apk >/dev/null 2>&1; then
+    cat > /etc/init.d/argo-temp <<EOF
+#!/sbin/openrc-run
+description="Argo temporary tunnel"
+supervisor=supervise-daemon
+command="/bin/bash"
+command_args="$script"
+respawn_delay=15
+respawn_max=0
+depend() {
+  need net
+}
+EOF
+    chmod +x /etc/init.d/argo-temp
+    rc-update add argo-temp default >/dev/null 2>&1
+    rc-service argo-temp restart >/dev/null 2>&1
+  else
+    cat > /etc/systemd/system/argo-temp.service <<EOF
+[Unit]
+Description=Argo temporary tunnel
+Wants=network-online.target
+After=network-online.target sing-box.service
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/bin/bash $script
+Restart=always
+RestartSec=15
+TimeoutStopSec=10
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable argo-temp >/dev/null 2>&1
+    systemctl restart argo-temp
+  fi
+}
+
+# 移除旧版脚本写入的开机启动项
+remove_legacy_argo_autostart() {
+  if crontab -l 2>/dev/null | grep -q 'url http'; then
+    crontab -l 2>/dev/null | sed '/url http/d' | crontab - >/dev/null 2>&1
+  fi
+  rm -f /etc/local.d/alpineargo.start
+}
+
+remove_argo_temp() {
+  if [ -f /etc/systemd/system/argo-temp.service ]; then
+    systemctl disable --now argo-temp >/dev/null 2>&1
+    rm -f /etc/systemd/system/argo-temp.service
+    systemctl daemon-reload
+    systemctl reset-failed argo-temp >/dev/null 2>&1
+  fi
+  if [ -f /etc/init.d/argo-temp ]; then
+    rc-service argo-temp stop >/dev/null 2>&1
+    rc-update del argo-temp default >/dev/null 2>&1
+    rm -f /etc/init.d/argo-temp
+  fi
+  remove_legacy_argo_autostart
+  pkill -f "$SBFOLDER/cloudflared tunnel --url http://localhost:" 2>/dev/null
+  rm -f "$SBFOLDER/argo_temp.sh" "$SBFOLDER/argo_temp_domain" "$SBFOLDER/vm_ws_argols.txt"
+}
+
+# 打开脚本时调用：把旧版临时隧道转为守护服务，并在监听端口或守护脚本变更后更新服务
+sync_argo_temp() {
+  local legacy="" clean_json port
+  if ! argo_temp_installed; then
+    crontab -l 2>/dev/null | grep -q 'cloudflared tunnel --url http' && legacy=1
+    [ -f /etc/local.d/alpineargo.start ] && legacy=1
+    pgrep -f "$SBFOLDER/cloudflared tunnel --url http://localhost:" >/dev/null 2>&1 && legacy=1
+    [ -z "$legacy" ] && return
+  fi
+  clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
+  jq -e '.inbounds | type == "array"' <<< "$clean_json" >/dev/null 2>&1 || return
+  port=$(jq -r '.inbounds[] | select(.tag == "vmess-ws-sb") | .listen_port // empty' <<< "$clean_json")
+  if [ -z "$port" ]; then
+    remove_argo_temp
+  elif [ -n "$legacy" ]; then
+    [ -x "$SBFOLDER/cloudflared" ] || return
+    green "正在将 Argo 临时隧道转为守护服务..."
+    argo_temp_domain > "$SBFOLDER/argo_temp_domain"
+    remove_legacy_argo_autostart
+    install_argo_temp "$port"
+  elif ! argo_temp_script "$port" | cmp -s - "$SBFOLDER/argo_temp.sh"; then
+    green "正在更新 Argo 临时隧道服务..."
+    install_argo_temp "$port"
   fi
 }
 
@@ -4219,7 +4386,7 @@ cfargoym() {
   yellow "0: 返回上层"
   readp "请选择【0-2】:" menu
   if [ "$menu" = "1" ]; then
-    cloudflaredargo
+    cloudflaredargo || return
     readp "输入Argo固定隧道Token: " argotoken
     readp "输入Argo固定隧道域名: " argoym
     pid=$(ps -ef 2>/dev/null | awk '/[c]loudflared.*run/ {print $2}')
@@ -4293,15 +4460,20 @@ cfargo() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
   local vm_listen_port=$(echo "$clean_json" | jq -r ' (.inbounds[] | select(.tag == "vmess-ws-sb") | .listen_port) // empty')
   if [ "$menu" = "1" ]; then
+    if [ -z "$vm_listen_port" ]; then
+      red "未找到 VMess-WS 协议，无法使用 Argo 临时隧道。" && sleep 2
+      return
+    fi
     green "请稍等……"
-    cloudflaredargo
-    ps -ef | grep "[l]ocalhost:$vm_listen_port" | awk '{print $2}' | xargs kill 2>/dev/null
-    nohup "$SBFOLDER/cloudflared" tunnel --url "http://localhost:$vm_listen_port" --edge-ip-version auto --no-autoupdate --protocol http2 > "$SBFOLDER/argo.log" 2>&1 &
+    cloudflaredargo || return
+    remove_argo_temp
+    : > "$SBFOLDER/argo.log"
+    install_argo_temp "$vm_listen_port"
     local argo_url=""
     local count=0
     while [ $count -lt 15 ]; do
       sleep 2
-      argo_url=$(grep -a -o -E '[a-zA-Z0-9.-]+\.trycloudflare\.com' "$SBFOLDER/argo.log" 2>/dev/null | head -n 1)
+      argo_url=$(argo_temp_domain)
       if [[ -n "$argo_url" ]]; then
         break
       fi
@@ -4325,34 +4497,14 @@ cfargo() {
       argo=$argo_url
       sbshare > /dev/null 2>&1
       blue "Argo临时隧道申请成功，域名验证有效：$argo" && sleep 2
-      if command -v apk >/dev/null 2>&1; then
-        cat > /etc/local.d/alpineargo.start <<EOF
-#!/bin/bash
-sleep 10
-nohup $SBFOLDER/cloudflared tunnel --url http://localhost:$vm_listen_port --edge-ip-version auto --no-autoupdate --protocol http2 > $SBFOLDER/argo.log 2>&1 &
-sleep 10
-printf "9\n1\n" | bash $SCRIPT_SHORTCUT > /dev/null 2>&1
-EOF
-        chmod +x /etc/local.d/alpineargo.start
-        rc-update add local default >/dev/null 2>&1
-      else
-        crontab -l 2>/dev/null > /tmp/crontab.tmp
-        sed -i '/url http/d' /tmp/crontab.tmp
-        echo "@reboot sleep 10 && /bin/bash -c \"nohup $SBFOLDER/cloudflared tunnel --url http://localhost:$vm_listen_port --edge-ip-version auto --no-autoupdate --protocol http2 > $SBFOLDER/argo.log 2>&1 & sleep 10 && printf \\\"9\n1\n\\\" | bash $SCRIPT_SHORTCUT > /dev/null 2>&1\"" >> /tmp/crontab.tmp
-        crontab /tmp/crontab.tmp >/dev/null 2>&1
-        rm /tmp/crontab.tmp
-      fi
     else
-      yellow "Argo临时域名验证暂不可用，请稍后再试"
+      # 域名稍后才申请到时，由守护服务刷新分享链接
+      [ -z "$argo_url" ] && echo none > "$SBFOLDER/argo_temp_domain"
+      [ -n "$argo_url" ] && sbshare > /dev/null 2>&1
+      yellow "Argo临时域名验证暂不可用，隧道会在后台继续尝试，请稍后用主菜单 9 查看"
     fi
   elif [ "$menu" = "2" ]; then
-    ps -ef | grep "[l]ocalhost:$vm_listen_port" | awk '{print $2}' | xargs kill 2>/dev/null
-    crontab -l 2>/dev/null > /tmp/crontab.tmp
-    sed -i '/url http/d' /tmp/crontab.tmp
-    crontab /tmp/crontab.tmp >/dev/null 2>&1
-    rm /tmp/crontab.tmp
-    rm -rf "$SBFOLDER/vm_ws_argols.txt"
-    rm -rf /etc/local.d/alpineargo.start
+    remove_argo_temp
     sbshare > /dev/null 2>&1
     green "Argo临时隧道已停止"
   else
@@ -8158,6 +8310,8 @@ restartsb() {
       systemctl restart caddy
     fi
   fi
+  # VMess-WS 的端口变更或协议被删除时，临时隧道需要同步更新
+  sync_argo_temp
 }
 
 stclre() {
@@ -10311,6 +10465,7 @@ unins() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json" 2>/dev/null)
   local vm_listen_port=$(echo "$clean_json" | jq -r ' (.inbounds[] | select(.tag == "vmess-ws-sb") | .listen_port) // empty' 2>/dev/null)
   [ -n "$vm_listen_port" ] && ps -ef | grep "[l]ocalhost:$vm_listen_port" | awk '{print $2}' | xargs kill 2>/dev/null
+  remove_argo_temp
   remove_health_service
   remove_all_proxy_services
   ps -ef | grep -E '[s]bwpph|[w]arp-plus|[g]ost|[u]sque|[c]loudflared|[c]addy' | awk '{print $2}' | xargs kill -9 2>/dev/null
@@ -11004,7 +11159,7 @@ showprotocol() {
 
     if [ "$argoym" = "已开启" ]; then
       if ps -ef 2>/dev/null | grep -q "[l]ocalhost:$port_vm_ws"; then
-        echo -e "Argo临时域名：${yellow}$(grep -a -o -E '[a-zA-Z0-9.-]+\.trycloudflare\.com' "$SBFOLDER/argo.log" 2>/dev/null | head -n 1)${plain}"
+        echo -e "Argo临时域名：${yellow}$(argo_temp_domain)${plain}"
       fi
       if ps -ef 2>/dev/null | grep -q '[c]loudflared.*run'; then
         echo -e "Argo固定域名：${yellow}$(cat "$SBFOLDER/sbargoym.log" 2>/dev/null)${plain}"
@@ -11631,5 +11786,6 @@ if [ -f "$SBFOLDER/sb.json" ]; then
   dedupe_outbounds
   migrate_proxy_instances
   sync_health_service
+  sync_argo_temp
 fi
 sb
