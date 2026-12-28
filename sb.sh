@@ -888,6 +888,7 @@ inssbjsonser() {
       certificatec="/var/Sing-Box-DuolaD/domain_cert.pem"
       certificatep="/var/Sing-Box-DuolaD/domain_private.key"
       ym_domain=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null)
+      ym_domain="${ym_domain#\*.}"
     elif [[ -f "$SBFOLDER/cert.pem" ]]; then
       certificatec="$SBFOLDER/cert.pem"
       certificatep="$SBFOLDER/private.key"
@@ -1632,10 +1633,43 @@ is_self_signed_file() {
   [[ -n "$issuer" && "${subject#*=}" == "${issuer#*=}" ]]
 }
 
+# 让记录的域名与已部署的域名证书一致；有改动时返回 0
+sync_cert_domain() {
+  local cert="/var/Sing-Box-DuolaD/domain_cert.pem" names cur
+  [[ -s "$cert" ]] && ! is_self_signed_file "$cert" || return 1
+  names=$(openssl x509 -noout -text -in "$cert" 2>/dev/null | grep -A1 "Subject Alternative Name" | tail -n 1 | tr ',' '\n' | sed -n 's/^ *DNS://p')
+  [[ -n "$names" ]] || return 1
+  cur=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null)
+  grep -qxF -- "$cur" <<< "$names" && return 1
+  cur=$(grep '^\*\.' <<< "$names" | head -n 1)
+  [[ -z "$cur" ]] && cur=$(head -n 1 <<< "$names")
+  echo "$cur" > /var/Sing-Box-DuolaD/domain.log
+}
+
+# 列出 acme.sh 中会写入 ip_cert.pem 或 domain_cert.pem 的续期配置 (参数为 ip 或 domain)
+list_cert_confs() {
+  grep -l "^Le_RealFullChainPath='/var/Sing-Box-DuolaD/${1}_cert\.pem'" ~/.acme.sh/*/*.conf 2>/dev/null
+}
+
+# 停止其他域名或 IP 的续期，避免它们续期后覆盖当前证书；第二个参数为要保留的名称，留空则全部停止
+drop_cert_renewals() {
+  local conf name
+  while IFS= read -r conf; do
+    name=$(basename "$conf" .conf)
+    [[ -z "$conf" || "$name" == "$2" ]] && continue
+    if [[ "${conf%/*}" == *_ecc ]]; then
+      ~/.acme.sh/acme.sh --remove -d "$name" --ecc >/dev/null 2>&1 < /dev/null
+    else
+      ~/.acme.sh/acme.sh --remove -d "$name" >/dev/null 2>&1 < /dev/null
+    fi
+  done <<< "$(list_cert_confs "$1")"
+}
+
 # 修正旧版安装的证书续期：
 # 1. Caddy 自动占用 80 端口做跳转，acme.sh 续期时无法监听，需要让出端口
 # 2. 续期命令使用 reload，无法让 Caddy 换上新证书，还会覆盖其他类型的默认证书，需要更新
 # 3. 被证书菜单误覆盖的 IP 或域名证书，需要恢复
+# 4. 换过域名或 IP 后，旧证书仍会续期并覆盖当前证书，只保留当前部署的那一份
 migrate_cert_renewal() {
   local conf type old new free_port_80=false need_restart=false
   if [[ -f /usr/local/bin/caddy ]] && grep -q "reverse_proxy" /etc/caddy/Caddyfile 2>/dev/null && \
@@ -1644,6 +1678,21 @@ migrate_cert_renewal() {
     free_port_80=true
     need_restart=true
   fi
+
+  if sync_cert_domain && [[ -f /etc/caddy/Caddyfile ]]; then
+    write_caddyfile
+    need_restart=true
+  fi
+
+  for type in ip domain; do
+    [[ $(list_cert_confs "$type" | wc -l) -gt 1 ]] || continue
+    while IFS= read -r conf; do
+      if cmp -s "${conf%/*}/fullchain.cer" "/var/Sing-Box-DuolaD/${type}_cert.pem"; then
+        drop_cert_renewals "$type" "$(basename "$conf" .conf)"
+        break
+      fi
+    done <<< "$(list_cert_confs "$type")"
+  done
 
   for conf in ~/.acme.sh/*/*.conf; do
     [[ -f "$conf" ]] || continue
@@ -1654,7 +1703,7 @@ migrate_cert_renewal() {
     # 换过域名或 IP 时会有多份原件，无法确定用哪一份，不自动恢复
     if is_self_signed_file "/var/Sing-Box-DuolaD/${type}_cert.pem" && \
        [[ -s "${conf%/*}/fullchain.cer" && -s "${conf%.conf}.key" ]] && \
-       [[ $(grep -l "^Le_RealFullChainPath='/var/Sing-Box-DuolaD/${type}_cert\.pem'" ~/.acme.sh/*/*.conf | wc -l) -eq 1 ]]; then
+       [[ $(list_cert_confs "$type" | wc -l) -eq 1 ]]; then
       cp -f "${conf%/*}/fullchain.cer" "/var/Sing-Box-DuolaD/${type}_cert.pem"
       cp -f "${conf%.conf}.key" "/var/Sing-Box-DuolaD/${type}_private.key"
       need_restart=true
@@ -1909,6 +1958,7 @@ setup_caddy_cert() {
           --key-file "/var/Sing-Box-DuolaD/ip_private.key" \
           --fullchain-file "/var/Sing-Box-DuolaD/ip_cert.pem" \
           --reloadcmd "$(cert_reload_cmd ip)"
+      drop_cert_renewals ip "$main_ip"
       chmod 600 /var/Sing-Box-DuolaD/ip_private.key
       chmod 644 /var/Sing-Box-DuolaD/ip_cert.pem
       cp -f /var/Sing-Box-DuolaD/ip_private.key /var/Sing-Box-DuolaD/private.key 2>/dev/null
@@ -1992,6 +2042,7 @@ setup_caddy_cert() {
           --key-file "/var/Sing-Box-DuolaD/domain_private.key" \
           --fullchain-file "/var/Sing-Box-DuolaD/domain_cert.pem" \
           --reloadcmd "$(cert_reload_cmd domain)"
+      drop_cert_renewals domain "$install_domain"
       chmod 600 /var/Sing-Box-DuolaD/domain_private.key
       chmod 644 /var/Sing-Box-DuolaD/domain_cert.pem
       cp -f /var/Sing-Box-DuolaD/domain_private.key /var/Sing-Box-DuolaD/private.key 2>/dev/null
@@ -2339,10 +2390,7 @@ sync_configs_from_sb_json() {
 }
 
 result_vl_vm_hy_tu() {
-  if [[ -f /var/Sing-Box-DuolaD/domain_cert.pem && -f /var/Sing-Box-DuolaD/domain_private.key ]]; then
-    ym=$(bash ~/.acme.sh/acme.sh --list 2>/dev/null | tail -1 | awk '{print $1}')
-    [ -n "$ym" ] && echo "$ym" > /var/Sing-Box-DuolaD/domain.log
-  fi
+  sync_cert_domain
   rm -rf "$SBFOLDER"/{vm_ws_argo.txt,vm_ws.txt,vm_ws_tls.txt}
   
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null | tr -d '[]')
@@ -2422,6 +2470,7 @@ result_vl_vm_hy_tu() {
 
   # Check certificate mode
   ym=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null)
+  ym="${ym#\*.}"  # 泛域名证书的节点使用主域名
   local cur_cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null)
   if [[ "$cur_cert_type" == "ip" ]]; then
     is_self_signed=false
@@ -6238,17 +6287,7 @@ ssl_uninstall_menu() {
   fi
 
   rm -f "/var/Sing-Box-DuolaD/${target_type}_cert.pem" "/var/Sing-Box-DuolaD/${target_type}_private.key"
-  if [[ "$target_type" == "ip" ]]; then
-    local server_ip=$(get_server_ip)
-    if command -v ~/.acme.sh/acme.sh &>/dev/null; then
-      ~/.acme.sh/acme.sh --remove -d "$server_ip" >/dev/null 2>&1
-    fi
-  elif [[ "$target_type" == "domain" ]]; then
-    local ym_domain=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null)
-    if [[ -n "$ym_domain" ]] && command -v ~/.acme.sh/acme.sh &>/dev/null; then
-      ~/.acme.sh/acme.sh --remove -d "$ym_domain" >/dev/null 2>&1
-    fi
-  fi
+  drop_cert_renewals "$target_type"
 
   blue "\n证书 $target_name 已成功卸载清理！"
   sleep 2
@@ -6640,6 +6679,7 @@ modify_protocol_config() {
         fi
         
         local sname=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null || get_self_domain)
+        sname="${sname#\*.}"
         jq --arg cert "$cpath" --arg key "$kpath" --arg sni "$sname" \
            '.inbounds[0].tls.enabled = true | .inbounds[0].tls.server_name = $sni | .inbounds[0].tls.certificate_path = $cert | .inbounds[0].tls.key_path = $key' \
            "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
