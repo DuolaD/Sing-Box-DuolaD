@@ -1666,8 +1666,14 @@ drop_cert_renewals() {
 # 2. 续期命令使用 reload，无法让 Caddy 换上新证书，还会覆盖其他类型的默认证书，需要更新
 # 3. 被证书菜单误覆盖的 IP 或域名证书，需要恢复
 # 4. 换过域名或 IP 后，旧证书仍会续期并覆盖当前证书，只保留当前部署的那一份
+# 5. 单独绑定的证书在旧版不生效，Caddy 也只加载了其中一种证书
 migrate_cert_renewal() {
   local conf type old new free_port_80=false need_restart=false
+  local binds=/var/Sing-Box-DuolaD/proto_certs.log
+  # 9 种反代协议的绑定全部相同，来自旧版的“切换当前全部协议”，改为跟随默认证书
+  if [[ $(grep -c . "$binds" 2>/dev/null) -eq 9 && $(cut -d: -f2 "$binds" | sort -u | wc -l) -eq 1 ]]; then
+    rm -f "$binds"
+  fi
   if [[ -f /usr/local/bin/caddy ]] && grep -q "reverse_proxy" /etc/caddy/Caddyfile 2>/dev/null && \
      ! grep -q "auto_https disable_redirects" /etc/caddy/Caddyfile; then
     write_caddyfile
@@ -1713,6 +1719,17 @@ migrate_cert_renewal() {
     new=$(printf '%s' "$new" | base64 | tr -d '\n')
     sed -i "s|^Le_ReloadCmd=.*|Le_ReloadCmd='__ACME_BASE64__START_${new}__ACME_BASE64__END_'|" "$conf"
   done
+  # 旧版只为正在使用的证书生成站点，补上其他已部署的证书
+  if [[ -f /usr/local/bin/caddy ]] && grep -q "reverse_proxy" /etc/caddy/Caddyfile 2>/dev/null; then
+    for type in self ip domain; do
+      [[ -s "/var/Sing-Box-DuolaD/${type}_cert.pem" && -s "/var/Sing-Box-DuolaD/${type}_private.key" ]] || continue
+      [[ "$type" == "domain" && ! -s /var/Sing-Box-DuolaD/domain.log ]] && continue
+      grep -q "/${type}_cert.pem" /etc/caddy/Caddyfile && continue
+      write_caddyfile
+      need_restart=true
+      break
+    done
+  fi
   $need_restart || return 0
 
   # 只重启正在运行的 Caddy，同时让之前续期的证书生效
@@ -1724,21 +1741,69 @@ migrate_cert_renewal() {
   return 0
 }
 
+# 默认证书类型；记录的证书不存在时改用已部署的证书
+default_cert_type() {
+  local type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null)
+  if [[ -z "$type" ]] || [[ "$type" != "self" && ! -s "/var/Sing-Box-DuolaD/${type}_cert.pem" ]]; then
+    type="self"
+    [[ -s /var/Sing-Box-DuolaD/ip_cert.pem ]] && type="ip"
+    [[ -s /var/Sing-Box-DuolaD/domain_cert.pem ]] && type="domain"
+  fi
+  echo "$type"
+}
+
+# 协议绑定的证书类型；没有单独绑定，或绑定的证书已不存在时使用默认证书
+bound_cert_type() {
+  local type=$(grep "^${1}:" /var/Sing-Box-DuolaD/proto_certs.log 2>/dev/null | tail -n 1 | cut -d: -f2)
+  if [[ -n "$type" && -s "/var/Sing-Box-DuolaD/${type}_cert.pem" ]]; then
+    echo "$type"
+  else
+    default_cert_type
+  fi
+}
+
+# 协议实际使用的证书类型：反代协议看绑定记录，直连协议看配置里的证书文件
+proto_cert_type() {
+  local tag="$1" cpath type
+  if [[ "$tag" =~ -(ws|hu|h2)-tls-sb$ && "$(get_proto_mode "$tag")" == "caddy" ]]; then
+    bound_cert_type "$tag"
+    return
+  fi
+  cpath=$(jq -r '.inbounds[0].tls.certificate_path // empty' "$SBFOLDER/conf/${tag}.json" 2>/dev/null)
+  case "$cpath" in
+    */self_cert.pem) echo "self"; return ;;
+    */ip_cert.pem) echo "ip"; return ;;
+    */domain_cert.pem) echo "domain"; return ;;
+    */cert.pem)
+      # 只改过预设时，cert.pem 与默认类型可能不同，以文件内容为准
+      for type in self ip domain; do
+        cmp -s "$cpath" "/var/Sing-Box-DuolaD/${type}_cert.pem" && echo "$type" && return
+      done
+      ;;
+  esac
+  default_cert_type
+}
+
+# 列出正在使用某类证书的协议
+protos_using_cert() {
+  local file tag
+  for file in "$SBFOLDER/conf"/*.json; do
+    jq -e '.inbounds[0].tls.certificate_path != null' "$file" >/dev/null 2>&1 || continue
+    tag=$(basename "$file" .json)
+    [[ "$(proto_cert_type "$tag")" == "$1" ]] && echo "$tag"
+  done
+}
+
 write_caddyfile() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
   
-  local server_ip=$(get_server_ip)
   local ym_domain=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null)
   local acme_port=$(cat /var/Sing-Box-DuolaD/acme_port.log 2>/dev/null || echo "9999")
-  local global_cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
 
   # Define Caddy-proxied protocol tags, ports, and paths
   local caddy_tags=("vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-h2-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb")
   
-  # Group lists
-  local group_self_proxies=""
-  local group_ip_proxies=""
-  local group_domain_proxies=""
+  local proxies=""
 
   local tag
   for tag in "${caddy_tags[@]}"; do
@@ -1754,10 +1819,6 @@ write_caddyfile() {
     fi
 
     if [[ -n "$port" && -n "$path" ]]; then
-      # Get certificate type for this protocol
-      local p_cert=$(grep -w "^${tag}:" /var/Sing-Box-DuolaD/proto_certs.log 2>/dev/null | cut -d: -f2)
-      [[ -z "$p_cert" ]] && p_cert="$global_cert_type"
-
       local proxy_directive=""
       if [[ "$tag" =~ "-h2-tls" ]]; then
         proxy_directive="  reverse_proxy /$path https://127.0.0.1:$port {
@@ -1769,16 +1830,8 @@ write_caddyfile() {
         proxy_directive="  reverse_proxy /$path 127.0.0.1:$port"
       fi
 
-      if [[ "$p_cert" == "self" ]]; then
-        group_self_proxies="${group_self_proxies}${proxy_directive}
+      proxies="${proxies}${proxy_directive}
 "
-      elif [[ "$p_cert" == "ip" ]]; then
-        group_ip_proxies="${group_ip_proxies}${proxy_directive}
-"
-      elif [[ "$p_cert" == "domain" ]]; then
-        group_domain_proxies="${group_domain_proxies}${proxy_directive}
-"
-      fi
     fi
   done
 
@@ -1792,31 +1845,30 @@ write_caddyfile() {
 }
 EOF
 
-  # 1. Self-signed block
-  if [[ -n "$group_self_proxies" ]]; then
-    restore_self_cert
+  [[ -n "$proxies" ]] || return 0
+  restore_self_cert
+
+  # 每个站点都包含全部路由，并加载所有已部署的证书，由 Caddy 按 SNI 选择
+  # 这样更换协议绑定的证书后，之前导出的链接仍能连接
+  local type tls_lines=""
+  for type in ip self; do
+    [[ -s "/var/Sing-Box-DuolaD/${type}_cert.pem" && -s "/var/Sing-Box-DuolaD/${type}_private.key" ]] || continue
+    tls_lines+="  tls /var/Sing-Box-DuolaD/${type}_cert.pem /var/Sing-Box-DuolaD/${type}_private.key
+"
+  done
+
+  # 1. 自签与 IP 证书共用一个站点；IP 证书在前，没有 SNI 时使用它
+  if [[ -n "$tls_lines" ]]; then
     cat >> /etc/caddy/Caddyfile <<EOF
 
 :443 {
-  tls /var/Sing-Box-DuolaD/self_cert.pem /var/Sing-Box-DuolaD/self_private.key
-  reverse_proxy /.well-known/acme-challenge/* 127.0.0.1:$acme_port
-$group_self_proxies}
+${tls_lines}  reverse_proxy /.well-known/acme-challenge/* 127.0.0.1:$acme_port
+$proxies}
 EOF
   fi
 
-  # 2. IP block
-  if [[ -n "$group_ip_proxies" && -n "$server_ip" ]]; then
-    cat >> /etc/caddy/Caddyfile <<EOF
-
-:443 {
-  tls /var/Sing-Box-DuolaD/ip_cert.pem /var/Sing-Box-DuolaD/ip_private.key
-  reverse_proxy /.well-known/acme-challenge/* 127.0.0.1:$acme_port
-$group_ip_proxies}
-EOF
-  fi
-
-  # 3. Domain block
-  if [[ -n "$group_domain_proxies" && -n "$ym_domain" ]]; then
+  # 2. 域名证书
+  if [[ -n "$ym_domain" && -s /var/Sing-Box-DuolaD/domain_cert.pem && -s /var/Sing-Box-DuolaD/domain_private.key ]]; then
     local caddy_domain_listen="$ym_domain:443"
     if [[ "$ym_domain" == \*.* ]]; then
       caddy_domain_listen="${ym_domain#*.}:443, $ym_domain:443"
@@ -1827,7 +1879,7 @@ EOF
 $caddy_domain_listen {
   tls /var/Sing-Box-DuolaD/domain_cert.pem /var/Sing-Box-DuolaD/domain_private.key
   reverse_proxy /.well-known/acme-challenge/* 127.0.0.1:$acme_port
-$group_domain_proxies}
+$proxies}
 EOF
   fi
 }
@@ -2405,6 +2457,47 @@ sync_configs_from_sb_json() {
   fi
 }
 
+# 按证书类型设置导出节点所需的变量 (SNI、证书指纹、各直连协议的地址)
+load_cert_params() {
+  link_cert_type="$1"
+  ym=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null)
+  ym="${ym#\*.}"  # 泛域名证书的节点使用主域名
+  is_self_signed=false
+  local addr addr_cl cert
+  if [[ "$link_cert_type" == "self" ]]; then
+    is_self_signed=true
+    cert="$SBFOLDER/self_cert.pem"
+    [[ -s "$cert" ]] || cert="$SBFOLDER/cert.pem"
+    SHA256=$(openssl x509 -in "$cert" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')
+    tls_sni=$(get_self_domain)
+    addr="$server_ip"
+    addr_cl="$server_ipcl"
+  elif [[ "$link_cert_type" == "domain" && -n "$ym" ]]; then
+    tls_sni="$ym"
+    addr="$ym"
+    addr_cl="$ym"
+  else
+    tls_sni=$(get_server_ip)
+    addr="$tls_sni"
+    addr_cl=$(cat "$SBFOLDER/server_ipcl.log" 2>/dev/null)
+    [[ -z "$addr_cl" || "$addr_cl" == "dual" ]] && addr_cl="$addr"
+  fi
+  hy2_name="$tls_sni"; sb_hy2_ip="$addr"; cl_hy2_ip="$addr_cl"
+  tu5_name="$tls_sni"; sb_tu5_ip="$addr"; cl_tu5_ip="$addr_cl"
+  an_name="$tls_sni"; sb_an_ip="$addr"; cl_an_ip="$addr_cl"
+}
+
+use_proto_cert() {
+  load_cert_params "$(proto_cert_type "$1")"
+}
+
+# 分享链接中的 TLS 参数
+link_tls_params() {
+  local params="insecure=0&allowInsecure=0"
+  [[ "$is_self_signed" == "true" ]] && params+="&pinnedPeerCertSha256=$SHA256"
+  echo "$params"
+}
+
 result_vl_vm_hy_tu() {
   sync_cert_domain
   rm -rf "$SBFOLDER"/{vm_ws_argo.txt,vm_ws.txt,vm_ws_tls.txt}
@@ -2484,34 +2577,6 @@ result_vl_vm_hy_tu() {
   ss_password=$(echo "$clean_json" | jq -r '.inbounds[] | select(.tag == "shadowsocks-sb") | .password // empty' 2>/dev/null | head -n 1)
   ss_method=$(echo "$clean_json" | jq -r '.inbounds[] | select(.tag == "shadowsocks-sb") | .method // empty' 2>/dev/null | head -n 1)
 
-  # Check certificate mode
-  ym=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null)
-  ym="${ym#\*.}"  # 泛域名证书的节点使用主域名
-  local cur_cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null)
-  if [[ "$cur_cert_type" == "ip" ]]; then
-    is_self_signed=false
-    local server_ip=$(get_server_ip)
-    tls_sni="$server_ip"
-  elif [[ "$cur_cert_type" == "domain" ]]; then
-    is_self_signed=false
-    tls_sni="${ym:-$(get_self_domain)}"
-  elif [[ "$cur_cert_type" == "self" ]]; then
-    is_self_signed=true
-    tls_sni=$(get_self_domain)
-  else
-    if [[ -f /var/Sing-Box-DuolaD/domain_cert.pem ]]; then
-      is_self_signed=false
-      tls_sni="${ym:-$(get_self_domain)}"
-    elif [[ -f /var/Sing-Box-DuolaD/ip_cert.pem ]]; then
-      is_self_signed=false
-      local server_ip=$(get_server_ip)
-      tls_sni="$server_ip"
-    else
-      is_self_signed=true
-      tls_sni=$(get_self_domain)
-    fi
-  fi
-
   # Hysteria 2 parameters
   hy2_ports=$(iptables -t nat -nL --line 2>/dev/null | grep -w "$port_hy2" | awk '{print $8}' | sed 's/dpts://; s/dpt://' | tr '\n' ',' | sed 's/,$//')
   if [[ -n $hy2_ports ]]; then
@@ -2533,74 +2598,14 @@ result_vl_vm_hy_tu() {
     tu5zfport="未添加"
   fi
   
-  if [[ -f "$SBFOLDER/cert.pem" ]]; then
-    SHA256=$(openssl x509 -in "$SBFOLDER/cert.pem" -outform DER | sha256sum | awk '{print $1}')
-    echo "$SHA256" > "$SBFOLDER/SHA256.txt"
-  fi
-  
-  # TUIC and AnyTLS ports are mapped already.
-  # Let's map variables for sharing client helpers
-  if [[ "$is_self_signed" = "true" ]]; then
-    SHA256=$(cat "$SBFOLDER/SHA256.txt" 2>/dev/null)
-    local s_dom=$(get_self_domain)
-    hy2_name="$s_dom"
-    sb_hy2_ip=$server_ip
-    cl_hy2_ip=$server_ipcl
-    ins_hy2=1
-    hy2_ins=false
-    
-    tu5_name="$s_dom"
-    sb_tu5_ip=$server_ip
-    cl_tu5_ip=$server_ipcl
-    ins=1
-    tu5_ins=true
-
-    an_name="$s_dom"
-    sb_an_ip=$server_ip
-    cl_an_ip=$server_ipcl
-    ins_an=1
-    an_ins=true
-  else
-    local cur_cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null)
-    local target_sni="$ym"
-    local target_ip="$ym"
-    local target_ipcl="$ym"
-    if [[ "$cur_cert_type" == "ip" || -z "$ym" ]]; then
-      local server_ip_val=$(get_server_ip)
-      local server_ipcl_val=$(cat "$SBFOLDER/server_ipcl.log" 2>/dev/null)
-      [[ -z "$server_ipcl_val" || "$server_ipcl_val" == "dual" ]] && server_ipcl_val="$server_ip_val"
-      target_sni="$server_ip_val"
-      target_ip="$server_ip_val"
-      target_ipcl="$server_ipcl_val"
-    fi
-
-    hy2_name="$target_sni"
-    sb_hy2_ip="$target_ip"
-    cl_hy2_ip="$target_ipcl"
-    ins_hy2=0
-    hy2_ins=false
-    
-    tu5_name="$target_sni"
-    sb_tu5_ip="$target_ip"
-    cl_tu5_ip="$target_ipcl"
-    ins=0
-    tu5_ins=false
-
-    an_name="$target_sni"
-    sb_an_ip="$target_ip"
-    cl_an_ip="$target_ipcl"
-    ins_an=0
-    an_ins=false
-  fi
+  # 默认使用全局证书；导出各协议时再用 use_proto_cert 换成该协议实际使用的证书
+  load_cert_params "$(default_cert_type)"
 }
 
 resvless() {
   [[ -z "$port_vl_re" && -z "$port_vl_ws_tls" && -z "$port_vl_hu_tls" ]] && return 0
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null)
-  local vl_tls_params="insecure=0&allowInsecure=0"
-  if [[ "$is_self_signed" = "true" ]]; then
-    vl_tls_params+="&pinnedPeerCertSha256=$SHA256"
-  fi
+  local vl_tls_params
   
   local caddy_active=false
   if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
@@ -2615,11 +2620,6 @@ resvless() {
   if $caddy_active; then
     [[ "$(get_proto_mode "vless-ws-tls-sb")" == "caddy" ]] && p_vl_ws="443"
     [[ "$(get_proto_mode "vless-hu-tls-sb")" == "caddy" ]] && p_vl_hu="443"
-    local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
-      s_ip_ws="$tls_sni"
-      s_ip_hu="$tls_sni"
-    fi
   fi
 
   local ip_tag="IPV4"
@@ -2651,6 +2651,9 @@ resvless() {
   fi
 
   if [[ -n "$port_vl_ws_tls" ]]; then
+    use_proto_cert "vless-ws-tls-sb"
+    vl_tls_params=$(link_tls_params)
+    [[ "$link_cert_type" == "domain" ]] && $caddy_active && s_ip_ws="$tls_sni"
     echo
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ "$server_ip" = "dual" ]]; then
@@ -2675,6 +2678,9 @@ resvless() {
   fi
 
   if [[ -n "$port_vl_hu_tls" ]]; then
+    use_proto_cert "vless-hu-tls-sb"
+    vl_tls_params=$(link_tls_params)
+    [[ "$link_cert_type" == "domain" ]] && $caddy_active && s_ip_hu="$tls_sni"
     echo
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ "$server_ip" = "dual" ]]; then
@@ -2716,11 +2722,6 @@ resvmess() {
   if $caddy_active; then
     [[ "$(get_proto_mode "vmess-ws-tls-sb")" == "caddy" ]] && p_vm_ws_tls="443"
     [[ "$(get_proto_mode "vmess-hu-tls-sb")" == "caddy" ]] && p_vm_hu_tls="443"
-    local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
-      s_ipcl_ws="$tls_sni"
-      s_ipcl_hu="$tls_sni"
-    fi
   fi
 
   local ip_tag="IPV4"
@@ -2797,6 +2798,8 @@ resvmess() {
   fi
 
   if [[ -n "$port_vm_ws_tls" ]]; then
+    use_proto_cert "vmess-ws-tls-sb"
+    [[ "$link_cert_type" == "domain" ]] && $caddy_active && s_ipcl_ws="$tls_sni"
     echo
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ -f "$SBFOLDER/cfvmadd_local.txt" ]]; then
@@ -2827,6 +2830,8 @@ resvmess() {
   fi
 
   if [[ -n "$port_vm_hu_tls" ]]; then
+    use_proto_cert "vmess-hu-tls-sb"
+    [[ "$link_cert_type" == "domain" ]] && $caddy_active && s_ipcl_hu="$tls_sni"
     echo
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ "$server_ip" = "dual" ]]; then
@@ -2853,6 +2858,7 @@ resvmess() {
 
 reshy2() {
   [[ -z "$port_hy2" ]] && return 0
+  use_proto_cert "hy2-sb"
   echo
   white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
   local hy2_params="insecure=0&alpn=h3"
@@ -2888,6 +2894,7 @@ reshy2() {
 
 restu5() {
   [[ -z "$port_tu" ]] && return 0
+  use_proto_cert "tuic5-sb"
   echo
   white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
   local tu5_params="insecure=0&allowInsecure=0&allow_insecure=0&alpn=h3"
@@ -2923,6 +2930,7 @@ restu5() {
 
 resan() {
   [[ -z "$port_an" ]] && return 0
+  use_proto_cert "anytls-sb"
   echo
   white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
   local an_params="sni=$an_name&allowInsecure=0&insecure=0"
@@ -2957,10 +2965,7 @@ resan() {
 restrojan() {
   [[ -z "$port_tr_tls" && -z "$port_tr_ws_tls" && -z "$port_tr_hu_tls" ]] && return 0
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null)
-  local tr_tls_params="insecure=0&allowInsecure=0"
-  if [[ "$is_self_signed" = "true" ]]; then
-    tr_tls_params+="&pinnedPeerCertSha256=$SHA256"
-  fi
+  local tr_tls_params
   
   local caddy_active=false
   if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
@@ -2973,19 +2978,16 @@ restrojan() {
   local s_ip_hu="$server_ip"
   
   if $caddy_active; then
-    p_tr_ws_tls="443"
-    p_tr_hu_tls="443"
-    local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
-      s_ip_ws="$tls_sni"
-      s_ip_hu="$tls_sni"
-    fi
+    [[ "$(get_proto_mode "trojan-ws-tls-sb")" == "caddy" ]] && p_tr_ws_tls="443"
+    [[ "$(get_proto_mode "trojan-hu-tls-sb")" == "caddy" ]] && p_tr_hu_tls="443"
   fi
 
   local ip_tag="IPV4"
   if [[ "$server_ip" =~ : ]]; then ip_tag="IPV6"; fi
 
   if [[ -n "$port_tr_tls" ]]; then
+    use_proto_cert "trojan-tls-sb"
+    tr_tls_params=$(link_tls_params)
     echo
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ "$server_ip" = "dual" ]]; then
@@ -3010,6 +3012,9 @@ restrojan() {
   fi
 
   if [[ -n "$port_tr_ws_tls" ]]; then
+    use_proto_cert "trojan-ws-tls-sb"
+    tr_tls_params=$(link_tls_params)
+    [[ "$link_cert_type" == "domain" ]] && $caddy_active && s_ip_ws="$tls_sni"
     echo
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ "$server_ip" = "dual" ]]; then
@@ -3034,6 +3039,9 @@ restrojan() {
   fi
 
   if [[ -n "$port_tr_hu_tls" ]]; then
+    use_proto_cert "trojan-hu-tls-sb"
+    tr_tls_params=$(link_tls_params)
+    [[ "$link_cert_type" == "domain" ]] && $caddy_active && s_ip_hu="$tls_sni"
     echo
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ "$server_ip" = "dual" ]]; then
@@ -3146,6 +3154,7 @@ resvmess_http() {
 
 resvmess_quic() {
   [[ -z "$port_vm_quic" ]] && return 0
+  use_proto_cert "vmess-quic-sb"
   echo
   white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null)
@@ -3174,6 +3183,7 @@ resvmess_quic() {
 
 resvmess_h2_tls() {
   [[ -z "$port_vm_h2_tls" ]] && return 0
+  use_proto_cert "vmess-h2-tls-sb"
   echo
   white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null)
@@ -3187,9 +3197,8 @@ resvmess_h2_tls() {
   local s_ip_h2="$server_ip"
   local h2_sni="$tls_sni"
   if $caddy_active; then
-    p_vm_h2="443"
-    local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+    [[ "$(get_proto_mode "vmess-h2-tls-sb")" == "caddy" ]] && p_vm_h2="443"
+    if [[ "$link_cert_type" == "domain" ]]; then
       s_ip_h2="$tls_sni"
     fi
   fi
@@ -3199,7 +3208,7 @@ resvmess_h2_tls() {
     local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
     local s_v4_h2="$v4_addr"
     local s_v6_h2="[$v6_addr]"
-    if $caddy_active && [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+    if $caddy_active && [[ "$link_cert_type" == "domain" ]]; then
       s_v4_h2="$tls_sni"
       s_v6_h2="$tls_sni"
     fi
@@ -3225,13 +3234,11 @@ resvmess_h2_tls() {
 
 resvless_h2_tls() {
   [[ -z "$port_vl_h2_tls" ]] && return 0
+  use_proto_cert "vless-h2-tls-sb"
   echo
   white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null)
-  local vl_tls_params="insecure=0&allowInsecure=0"
-  if [[ "$is_self_signed" = "true" ]]; then
-    vl_tls_params+="&pinnedPeerCertSha256=$SHA256"
-  fi
+  local vl_tls_params=$(link_tls_params)
 
   local caddy_active=false
   if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
@@ -3242,9 +3249,8 @@ resvless_h2_tls() {
   local s_ip_h2="$server_ip"
   local h2_sni="$tls_sni"
   if $caddy_active; then
-    p_vl_h2="443"
-    local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+    [[ "$(get_proto_mode "vless-h2-tls-sb")" == "caddy" ]] && p_vl_h2="443"
+    if [[ "$link_cert_type" == "domain" ]]; then
       s_ip_h2="$tls_sni"
     fi
   fi
@@ -3254,7 +3260,7 @@ resvless_h2_tls() {
     local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
     local s_v4_h2="$v4_addr"
     local s_v6_h2="[$v6_addr]"
-    if $caddy_active && [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+    if $caddy_active && [[ "$link_cert_type" == "domain" ]]; then
       s_v4_h2="$tls_sni"
       s_v6_h2="$tls_sni"
     fi
@@ -3280,6 +3286,7 @@ resvless_h2_tls() {
 
 restrojan_h2_tls() {
   [[ -z "$port_tr_h2_tls" ]] && return 0
+  use_proto_cert "trojan-h2-tls-sb"
   echo
   white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null | tr -d '[]')
@@ -3293,9 +3300,8 @@ restrojan_h2_tls() {
   local s_ip_h2="$server_ip"
   local h2_sni="$tls_sni"
   if $caddy_active; then
-    p_tr_h2="443"
-    local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+    [[ "$(get_proto_mode "trojan-h2-tls-sb")" == "caddy" ]] && p_tr_h2="443"
+    if [[ "$link_cert_type" == "domain" ]]; then
       s_ip_h2="$tls_sni"
     fi
   fi
@@ -3305,7 +3311,7 @@ restrojan_h2_tls() {
     local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
     local s_v4_h2="$v4_addr"
     local s_v6_h2="[$v6_addr]"
-    if $caddy_active && [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+    if $caddy_active && [[ "$link_cert_type" == "domain" ]]; then
       s_v4_h2="$tls_sni"
       s_v6_h2="$tls_sni"
     fi
@@ -3394,15 +3400,7 @@ sb_client() {
   # This builds the complete client configurations for SFA/SFI/SFW and Clash Meta (Mihomo)
   # dynamically utilizing jq, reducing 1000+ lines of duplicate templates.
 
-  local cur_cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-  local cert_content=""
-  if [[ "$is_self_signed" == "true" ]]; then
-    if [[ -f "$SBFOLDER/ca.pem" ]]; then
-      cert_content=$(awk '/-----BEGIN CERTIFICATE-----/{flag=1} flag{print} /-----END CERTIFICATE-----/{flag=0; exit}' "$SBFOLDER/ca.pem")
-    elif [[ -f "$SBFOLDER/cert.pem" ]]; then
-      cert_content=$(awk '/-----BEGIN CERTIFICATE-----/{flag=1} flag{print} /-----END CERTIFICATE-----/{flag=0; exit}' "$SBFOLDER/cert.pem")
-    fi
-  fi
+  local cert_content="" cl_tls_common="" cl_tls_caddy=""
 
   local caddy_active=false
   if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
@@ -3420,16 +3418,6 @@ sb_client() {
   local cl_p_tr_hu="$port_tr_hu_tls"
   local cl_p_tr_h2="$port_tr_h2_tls"
 
-  local cl_s_vl_ws="$tls_sni"
-  local cl_s_vl_hu="$tls_sni"
-  local cl_s_vl_h2="$tls_sni"
-  local cl_s_vm_ws="$tls_sni"
-  local cl_s_vm_hu="$tls_sni"
-  local cl_s_vm_h2="$tls_sni"
-  local cl_s_tr_ws="$tls_sni"
-  local cl_s_tr_hu="$tls_sni"
-  local cl_s_tr_h2="$tls_sni"
-
   if $caddy_active; then
     [[ "$(get_proto_mode "vless-ws-tls-sb")" == "caddy" ]] && cl_p_vl_ws="443"
     [[ "$(get_proto_mode "vless-hu-tls-sb")" == "caddy" ]] && cl_p_vl_hu="443"
@@ -3440,19 +3428,6 @@ sb_client() {
     [[ "$(get_proto_mode "trojan-ws-tls-sb")" == "caddy" ]] && cl_p_tr_ws="443"
     [[ "$(get_proto_mode "trojan-hu-tls-sb")" == "caddy" ]] && cl_p_tr_hu="443"
     [[ "$(get_proto_mode "trojan-h2-tls-sb")" == "caddy" ]] && cl_p_tr_h2="443"
-    
-    local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
-      cl_s_vl_ws="$tls_sni"
-      cl_s_vl_hu="$tls_sni"
-      cl_s_vl_h2="$tls_sni"
-      cl_s_vm_ws="$tls_sni"
-      cl_s_vm_hu="$tls_sni"
-      cl_s_vm_h2="$tls_sni"
-      cl_s_tr_ws="$tls_sni"
-      cl_s_tr_hu="$tls_sni"
-      cl_s_tr_h2="$tls_sni"
-    fi
   fi
 
   # 1. BASE TEMPLATE FOR CLIENT (SING-BOX)
@@ -3576,13 +3551,13 @@ $extra_yaml\n\n"
       echo "single|$local_cdn"
     else
       local is_domain=false
-      if [[ "$is_self_signed" == "false" && -n "$ym_domain" && "$ym_domain" != "$(get_self_domain)" ]]; then
+      if [[ "$link_cert_type" == "domain" && -n "$ym_domain" && "$ym_domain" != "$(get_self_domain)" ]]; then
         if ! [[ "$ym_domain" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
           is_domain=true
         fi
       fi
       if $is_domain; then
-        echo "single|$ym_domain"
+        echo "single|${ym_domain#\*.}"
       elif [[ "$server_ipcl" = "dual" ]]; then
         echo "v4|$v4_addr v6|$v6_addr"
       else
@@ -3593,29 +3568,30 @@ $extra_yaml\n\n"
     fi
   }
 
-  local cl_tls_common=""
-  if [[ "$is_self_signed" = "true" ]]; then
-    local indented_cert=$(echo "$cert_content" | sed 's/^/    /')
+  # 按协议实际使用的证书准备 TLS 参数
+  use_client_cert() {
+    use_proto_cert "$1"
+    cert_content=""
+    cl_tls_common="  skip-cert-verify: false"
+    cl_tls_caddy="  skip-cert-verify: false"
+    [[ "$is_self_signed" == "true" ]] || return 0
+    local f
+    for f in ca.pem self_cert.pem cert.pem; do
+      [[ -s "$SBFOLDER/$f" ]] || continue
+      cert_content=$(awk '/-----BEGIN CERTIFICATE-----/{flag=1} flag{print} /-----END CERTIFICATE-----/{flag=0; exit}' "$SBFOLDER/$f")
+      break
+    done
     cl_tls_common="  skip-cert-verify: false
   ca-str: |
-$indented_cert"
-  else
-    cl_tls_common="  skip-cert-verify: false"
-  fi
-
-  local cl_tls_caddy=""
-  if $caddy_active; then
-    if [[ "$is_self_signed" = "true" ]]; then
-      cl_tls_caddy="  skip-cert-verify: true"
-    else
-      cl_tls_caddy="  skip-cert-verify: false"
-    fi
-  else
+$(echo "$cert_content" | sed 's/^/    /')"
     cl_tls_caddy="$cl_tls_common"
-  fi
+    $caddy_active && cl_tls_caddy="  skip-cert-verify: true"
+    return 0
+  }
 
   # 1. VLESS Reality
   if [[ -n "$port_vl_re" ]]; then
+    use_client_cert "vless-reality-sb"
     local re_fp=$(get_reality_fp "vl_re")
     local cl_re_kex=""
     [[ "$(get_reality_kex "vl_re")" == "x25519mlkem768" ]] && cl_re_kex=$'\n    support-x25519mlkem768: true'
@@ -3646,7 +3622,8 @@ $indented_cert"
 
   # 2. VLESS WS TLS
   if [[ -n "$port_vl_ws_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_vl_ws" "$cl_s_vl_ws")
+    use_client_cert "vless-ws-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_vl_ws" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
@@ -3654,7 +3631,7 @@ $indented_cert"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local node_sni="$tls_sni"
-      [[ "$cur_cert_type" == "ip" ]] && node_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
       local vl_ws_extra=$(jq -n --arg uuid "$uuid_vl_ws" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{uuid: $uuid, transport: {type: "ws", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
@@ -3675,7 +3652,8 @@ $cl_tls_caddy
 
   # 3. VLESS HTTPUpgrade TLS
   if [[ -n "$port_vl_hu_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_vl_hu" "$cl_s_vl_hu")
+    use_client_cert "vless-hu-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_vl_hu" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
@@ -3683,7 +3661,7 @@ $cl_tls_caddy
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local node_sni="$tls_sni"
-      [[ "$cur_cert_type" == "ip" ]] && node_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
       local vl_hu_extra=$(jq -n --arg uuid "$uuid_vl_hu" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{uuid: $uuid, transport: {type: "httpupgrade", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
@@ -3704,6 +3682,7 @@ $cl_tls_caddy
 
   # 4. VMess WS (No TLS)
   if [[ -n "$port_vm_ws" ]]; then
+    use_client_cert "vmess-ws-sb"
     local servers_list=$(resolve_servers "$port_vm_ws" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -3731,7 +3710,8 @@ $cl_tls_caddy
 
   # 5. VMess WS TLS
   if [[ -n "$port_vm_ws_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_vm_ws" "$cl_s_vm_ws")
+    use_client_cert "vmess-ws-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_vm_ws" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
@@ -3739,7 +3719,7 @@ $cl_tls_caddy
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local node_sni="$tls_sni"
-      [[ "$cur_cert_type" == "ip" ]] && node_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
       local vm_ws_tls_extra=$(jq -n --arg uuid "$uuid_vm_ws_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "ws", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
@@ -3762,7 +3742,8 @@ $cl_tls_caddy
 
   # 6. VMess HTTPUpgrade TLS
   if [[ -n "$port_vm_hu_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_vm_hu" "$cl_s_vm_hu")
+    use_client_cert "vmess-hu-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_vm_hu" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
@@ -3770,7 +3751,7 @@ $cl_tls_caddy
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local node_sni="$tls_sni"
-      [[ "$cur_cert_type" == "ip" ]] && node_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
       local vm_hu_tls_extra=$(jq -n --arg uuid "$uuid_vm_hu_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "httpupgrade", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
@@ -3793,6 +3774,7 @@ $cl_tls_caddy
 
   # 7. Trojan TLS
   if [[ -n "$port_tr_tls" ]]; then
+    use_client_cert "trojan-tls-sb"
     local servers_list=$(resolve_servers "$port_tr_tls" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -3801,7 +3783,7 @@ $cl_tls_caddy
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local node_sni="$tls_sni"
-      [[ "$cur_cert_type" == "ip" ]] && node_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
       local tr_tls_extra=$(jq -n --arg uuid "$uuid_tr_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{password: $uuid, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
@@ -3818,7 +3800,8 @@ $cl_tls_common"
 
   # 8. Trojan WS TLS
   if [[ -n "$port_tr_ws_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_tr_ws" "$cl_s_tr_ws")
+    use_client_cert "trojan-ws-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_tr_ws" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
@@ -3826,7 +3809,7 @@ $cl_tls_common"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local node_sni="$tls_sni"
-      [[ "$cur_cert_type" == "ip" ]] && node_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
       local tr_ws_extra=$(jq -n --arg uuid "$uuid_tr_ws_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{password: $uuid, transport: {type: "ws", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
@@ -3847,7 +3830,8 @@ $cl_tls_caddy
 
   # 9. Trojan HTTPUpgrade TLS
   if [[ -n "$port_tr_hu_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_tr_hu" "$cl_s_tr_hu")
+    use_client_cert "trojan-hu-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_tr_hu" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
@@ -3855,7 +3839,7 @@ $cl_tls_caddy
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local node_sni="$tls_sni"
-      [[ "$cur_cert_type" == "ip" ]] && node_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
       local tr_hu_extra=$(jq -n --arg uuid "$uuid_tr_hu_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{password: $uuid, transport: {type: "httpupgrade", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
@@ -3876,6 +3860,7 @@ $cl_tls_caddy
 
   # 10. Shadowsocks (SS-2022)
   if [[ -n "$port_ss" ]]; then
+    use_client_cert "shadowsocks-sb"
     local servers_list=$(resolve_servers "$port_ss" "$server_ipcl")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -3896,6 +3881,7 @@ $cl_tls_caddy
 
   # 11. Hysteria 2
   if [[ -n "$port_hy2" ]]; then
+    use_client_cert "hy2-sb"
     local servers_list=$(resolve_servers "$port_hy2" "$cl_hy2_ip")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -3904,7 +3890,7 @@ $cl_tls_caddy
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local cur_hy2_sni="$hy2_name"
-      [[ "$cur_cert_type" == "ip" ]] && cur_hy2_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && cur_hy2_sni="$s_addr"
       
       local hy2_tls_obj=$(jq -n --arg name "$cur_hy2_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{enabled: true, server_name: $name, insecure: false, alpn: ["h3"]} + (if $is_self and ($cert | length) > 0 then { certificate: [$cert] } else {} end)')
@@ -3943,6 +3929,7 @@ $cl_tls_common"
 
   # 12. Tuic-v5
   if [[ -n "$port_tu" ]]; then
+    use_client_cert "tuic5-sb"
     local servers_list=$(resolve_servers "$port_tu" "$cl_tu5_ip")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -3951,7 +3938,7 @@ $cl_tls_common"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local cur_tu5_sni="$tu5_name"
-      [[ "$cur_cert_type" == "ip" ]] && cur_tu5_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && cur_tu5_sni="$s_addr"
       
       local tu5_tls_obj=$(jq -n --arg name "$cur_tu5_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{enabled: true, server_name: $name, insecure: false, alpn: ["h3"]} + (if $is_self and ($cert | length) > 0 then { certificate: [$cert] } else {} end)')
@@ -3974,6 +3961,7 @@ $cl_tls_common"
 
   # 13. AnyTLS
   if [[ -n "$port_an" ]]; then
+    use_client_cert "anytls-sb"
     local servers_list=$(resolve_servers "$port_an" "$sb_an_ip")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -3992,6 +3980,7 @@ $cl_tls_common"
 
   # VMess-TCP
   if [[ -n "$port_vm_tcp" ]]; then
+    use_client_cert "vmess-tcp-sb"
     local servers_list=$(resolve_servers "$port_vm_tcp" "$server_ipcl")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -4012,6 +4001,7 @@ $cl_tls_common"
 
   # VMess-HTTP
   if [[ -n "$port_vm_http" ]]; then
+    use_client_cert "vmess-http-sb"
     local servers_list=$(resolve_servers "$port_vm_http" "$server_ipcl")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -4032,6 +4022,7 @@ $cl_tls_common"
 
   # VMess-QUIC
   if [[ -n "$port_vm_quic" ]]; then
+    use_client_cert "vmess-quic-sb"
     local servers_list=$(resolve_servers "$port_vm_quic" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -4040,7 +4031,7 @@ $cl_tls_common"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       local node_sni="$tls_sni"
-      [[ "$cur_cert_type" == "ip" ]] && node_sni="$s_addr"
+      [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       local vm_quic_extra=$(jq -n --arg uuid "$uuid_vm_quic" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "quic"}, tls: ({enabled: true, server_name: $sni, insecure: false, alpn: ["h3"]} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vmess-quic${suffix}" "vmess" "$s_addr" "$port_vm_quic" "$vm_quic_extra"
@@ -4057,14 +4048,15 @@ $cl_tls_common"
 
   # VMess-H2-TLS
   if [[ -n "$port_vm_h2_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_vm_h2" "$cl_s_vm_h2")
+    use_client_cert "vmess-h2-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_vm_h2" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
       local ip_tag="IPV4"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
-      local vm_h2_extra=$(jq -n --arg uuid "$uuid_vm_h2_tls" --arg sni "$cl_s_vm_h2" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+      local vm_h2_extra=$(jq -n --arg uuid "$uuid_vm_h2_tls" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "http", host: [$sni], path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vmess-h2-tls${suffix}" "vmess" "$s_addr" "$cl_p_vm_h2" "$vm_h2_extra"
       local cl_vm_h2_opts="  uuid: $uuid_vm_h2_tls
@@ -4072,11 +4064,11 @@ $cl_tls_common"
   cipher: auto
   network: h2
   tls: true
-  servername: $cl_s_vm_h2
+  servername: $tls_sni
 $cl_tls_caddy
   h2-opts:
     host:
-      - $cl_s_vm_h2
+      - $tls_sni
     path: /$uuid_vm_h2_tls"
       add_clash_proxy "vmess-h2-tls${suffix}" "vmess" "$s_addr" "$cl_p_vm_h2" "$cl_vm_h2_opts"
     done
@@ -4084,24 +4076,25 @@ $cl_tls_caddy
 
   # VLESS-H2-TLS
   if [[ -n "$port_vl_h2_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_vl_h2" "$cl_s_vl_h2")
+    use_client_cert "vless-h2-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_vl_h2" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
       local ip_tag="IPV4"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
-      local vl_h2_extra=$(jq -n --arg uuid "$uuid_vl_h2" --arg sni "$cl_s_vl_h2" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+      local vl_h2_extra=$(jq -n --arg uuid "$uuid_vl_h2" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{uuid: $uuid, transport: {type: "http", host: [$sni], path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vless-h2-tls${suffix}" "vless" "$s_addr" "$cl_p_vl_h2" "$vl_h2_extra"
       local cl_vl_h2_opts="  uuid: $uuid_vl_h2
   network: h2
   tls: true
-  servername: $cl_s_vl_h2
+  servername: $tls_sni
 $cl_tls_caddy
   h2-opts:
     host:
-      - $cl_s_vl_h2
+      - $tls_sni
     path: /$uuid_vl_h2"
       add_clash_proxy "vless-h2-tls${suffix}" "vless" "$s_addr" "$cl_p_vl_h2" "$cl_vl_h2_opts"
     done
@@ -4109,24 +4102,25 @@ $cl_tls_caddy
 
   # Trojan-H2-TLS
   if [[ -n "$port_tr_h2_tls" ]]; then
-    local servers_list=$(resolve_servers "$cl_p_tr_h2" "$cl_s_tr_h2")
+    use_client_cert "trojan-h2-tls-sb"
+    local servers_list=$(resolve_servers "$cl_p_tr_h2" "$tls_sni")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
       local s_addr=$(echo "$s_info" | cut -d'|' -f2)
       local ip_tag="IPV4"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
-      local tr_h2_extra=$(jq -n --arg password "$uuid_tr_h2_tls" --arg sni "$cl_s_tr_h2" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+      local tr_h2_extra=$(jq -n --arg password "$uuid_tr_h2_tls" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{password: $password, transport: {type: "http", host: [$sni], path: $password}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "trojan-h2-tls${suffix}" "trojan" "$s_addr" "$cl_p_tr_h2" "$tr_h2_extra"
       local cl_tr_h2_opts="  password: $uuid_tr_h2_tls
   network: h2
   tls: true
-  servername: $cl_s_tr_h2
+  servername: $tls_sni
 $cl_tls_caddy
   h2-opts:
     host:
-      - $cl_s_tr_h2
+      - $tls_sni
     path: /$uuid_tr_h2_tls"
       add_clash_proxy "trojan-h2-tls${suffix}" "trojan" "$s_addr" "$cl_p_tr_h2" "$cl_tr_h2_opts"
     done
@@ -4134,6 +4128,7 @@ $cl_tls_caddy
 
   # VLESS-HTTP2-REALITY
   if [[ -n "$port_vl_h2_re" ]]; then
+    use_client_cert "vless-h2-reality-sb"
     local re_fp=$(get_reality_fp "vl_h2_re")
     local cl_re_kex=""
     [[ "$(get_reality_kex "vl_h2_re")" == "x25519mlkem768" ]] && cl_re_kex=$'\n    support-x25519mlkem768: true'
@@ -6073,28 +6068,7 @@ ssl_deploy_menu() {
       setup_caddy_cert
       config_apply_cert "self"
       
-      local check_self_usage=false
-      local proto_tags=("vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-h2-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb")
-      local global_cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-      local tag
-      for tag in "${proto_tags[@]}"; do
-        if [[ -f "$SBFOLDER/conf/${tag}.json" ]]; then
-          local p_cert=$(grep -w "^${tag}:" /var/Sing-Box-DuolaD/proto_certs.log 2>/dev/null | cut -d: -f2)
-          [[ -z "$p_cert" ]] && p_cert="$global_cert_type"
-          [[ "$p_cert" == "self" ]] && check_self_usage=true
-        fi
-      done
-      local direct_tags=("trojan-tls-sb" "hy2-sb" "tuic5-sb" "anytls-sb")
-      for tag in "${direct_tags[@]}"; do
-        local f_conf="$SBFOLDER/conf/${tag}.json"
-        if [[ -f "$f_conf" ]]; then
-          local cpath=$(jq -r '.inbounds[0].tls.certificate_path // empty' "$f_conf")
-          if [[ "$cpath" == "/var/Sing-Box-DuolaD/self_cert.pem" || ("$cpath" == "/var/Sing-Box-DuolaD/cert.pem" && "$global_cert_type" == "self") ]]; then
-            check_self_usage=true
-          fi
-        fi
-      done
-      if $check_self_usage; then
+      if [[ -n "$(protos_using_cert self)" ]]; then
         yellow "\n提示：自签证书及其密钥指纹已更新，所有使用自签证书的协议需要重新导出并更新客户端代理配置信息才能正常连接！"
         sleep 3
       fi
@@ -6251,34 +6225,11 @@ ssl_uninstall_menu() {
   local proto_names=("VLESS-Reality" "VLESS-WS-TLS" "VLESS-HTTPUpgrade-TLS" "VLESS-H2-TLS" "VLESS-HTTP2-REALITY" "VMess-WS" "VMess-WS-TLS" "VMess-HTTPUpgrade-TLS" "VMess-TCP" "VMess-HTTP" "VMess-QUIC" "VMess-H2-TLS" "Trojan-TLS" "Trojan-WS-TLS" "Trojan-HTTPUpgrade-TLS" "Trojan-H2-TLS" "Shadowsocks" "Hysteria 2" "Tuic-v5" "AnyTLS" "Socks")
   local proto_tags=("vless-reality-sb" "vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vless-h2-reality-sb" "vmess-ws-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-tcp-sb" "vmess-http-sb" "vmess-quic-sb" "vmess-h2-tls-sb" "trojan-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb" "shadowsocks-sb" "hy2-sb" "tuic5-sb" "anytls-sb" "socks-sb")
 
-  local global_cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
   local affected_protocols=()
-
+  local using=$(protos_using_cert "$target_type")
   local i
   for ((i=0; i<${#proto_names[@]}; i++)); do
-    local tag="${proto_tags[$i]}"
-    local name="${proto_names[$i]}"
-    local file="$SBFOLDER/conf/${tag}.json"
-    if [[ -f "$file" ]]; then
-      local bound_cert=""
-      if [[ "$tag" == "vless-ws-tls-sb" || "$tag" == "vless-hu-tls-sb" || "$tag" == "vless-h2-tls-sb" || \
-            "$tag" == "vmess-ws-tls-sb" || "$tag" == "vmess-hu-tls-sb" || "$tag" == "vmess-h2-tls-sb" || \
-            "$tag" == "trojan-ws-tls-sb" || "$tag" == "trojan-hu-tls-sb" || "$tag" == "trojan-h2-tls-sb" ]]; then
-        bound_cert=$(grep -w "^${tag}:" /var/Sing-Box-DuolaD/proto_certs.log 2>/dev/null | cut -d: -f2)
-        [[ -z "$bound_cert" ]] && bound_cert="$global_cert_type"
-      elif [[ "$tag" == "trojan-tls-sb" || "$tag" == "hy2-sb" || "$tag" == "tuic5-sb" || "$tag" == "anytls-sb" ]]; then
-        local cpath=$(jq -r '.inbounds[0].tls.certificate_path // empty' "$file")
-        if [[ "$cpath" == "/var/Sing-Box-DuolaD/${target_type}_cert.pem" ]]; then
-          bound_cert="$target_type"
-        elif [[ "$cpath" == "/var/Sing-Box-DuolaD/cert.pem" || "$cpath" == "$SBFOLDER/cert.pem" ]]; then
-          bound_cert="$global_cert_type"
-        fi
-      fi
-
-      if [[ "$bound_cert" == "$target_type" ]]; then
-        affected_protocols+=("$name")
-      fi
-    fi
+    grep -qxF -- "${proto_tags[$i]}" <<< "$using" && affected_protocols+=("${proto_names[$i]}")
   done
 
   if [[ ${#affected_protocols[@]} -gt 0 ]]; then
@@ -6298,6 +6249,27 @@ ssl_uninstall_menu() {
 
   rm -f "/var/Sing-Box-DuolaD/${target_type}_cert.pem" "/var/Sing-Box-DuolaD/${target_type}_private.key"
   drop_cert_renewals "$target_type"
+  # 卸载的是默认证书时，默认改为其他已部署的证书
+  if [[ "$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")" == "$target_type" ]]; then
+    local other
+    for other in self ip domain; do
+      [[ -s "/var/Sing-Box-DuolaD/${other}_cert.pem" && -s "/var/Sing-Box-DuolaD/${other}_private.key" ]] || continue
+      echo "$other" > /var/Sing-Box-DuolaD/cert_type.log
+      cp -f "/var/Sing-Box-DuolaD/${other}_cert.pem" /var/Sing-Box-DuolaD/cert.pem
+      cp -f "/var/Sing-Box-DuolaD/${other}_private.key" /var/Sing-Box-DuolaD/private.key
+      break
+    done
+  fi
+  # Caddy 不再加载已删除的证书，否则下次重启会失败
+  if systemctl is-active --quiet caddy 2>/dev/null; then
+    write_caddyfile
+    systemctl restart caddy
+  elif rc-service caddy status 2>/dev/null | grep -q "started"; then
+    write_caddyfile
+    rc-service caddy restart
+  elif grep -q "reverse_proxy" /etc/caddy/Caddyfile 2>/dev/null; then
+    write_caddyfile
+  fi
 
   blue "\n证书 $target_name 已成功卸载清理！"
   sleep 2
@@ -6368,24 +6340,13 @@ ssl_switch_all_protocols_menu() {
     return
   fi
 
-  local proto_tags=("vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-h2-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb")
-  touch /var/Sing-Box-DuolaD/proto_certs.log
-  local tag
-  for tag in "${proto_tags[@]}"; do
-    sed -i "/^${tag}:/d" /var/Sing-Box-DuolaD/proto_certs.log
-    echo "${tag}:${target_type}" >> /var/Sing-Box-DuolaD/proto_certs.log
-  done
-
-  local direct_tags=("trojan-tls-sb" "hy2-sb" "tuic5-sb" "anytls-sb")
-  for tag in "${direct_tags[@]}"; do
-    local f_conf="$SBFOLDER/conf/${tag}.json"
-    if [[ -f "$f_conf" ]]; then
-      local cpath="/var/Sing-Box-DuolaD/${target_type}_cert.pem"
-      local kpath="/var/Sing-Box-DuolaD/${target_type}_private.key"
-      jq --arg cert "$cpath" --arg key "$kpath" \
-         '.inbounds[0].tls.certificate_path = $cert | .inbounds[0].tls.key_path = $key' \
-         "$f_conf" > /tmp/tmp.json && mv /tmp/tmp.json "$f_conf"
-    fi
+  # 清除单独绑定，全部协议跟随默认证书
+  rm -f /var/Sing-Box-DuolaD/proto_certs.log
+  local f_conf
+  for f_conf in "$SBFOLDER/conf"/*.json; do
+    jq -e '.inbounds[0].tls.certificate_path != null' "$f_conf" >/dev/null 2>&1 || continue
+    jq '.inbounds[0].tls.certificate_path = "/var/Sing-Box-DuolaD/cert.pem" | .inbounds[0].tls.key_path = "/var/Sing-Box-DuolaD/private.key"' \
+       "$f_conf" > /tmp/tmp.json && mv /tmp/tmp.json "$f_conf"
   done
 
   config_apply_cert "$target_type"
@@ -6674,9 +6635,7 @@ modify_protocol_config() {
       set_proto_mode "$sel_tag" "$new_mode"
       
       if [[ "$new_mode" == "direct" ]]; then
-        local global_cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-        local p_cert=$(grep -w "^${sel_tag}:" /var/Sing-Box-DuolaD/proto_certs.log 2>/dev/null | cut -d: -f2)
-        [[ -z "$p_cert" ]] && p_cert="$global_cert_type"
+        local p_cert=$(bound_cert_type "$sel_tag")
         
         local cpath="/var/Sing-Box-DuolaD/cert.pem"
         local kpath="/var/Sing-Box-DuolaD/private.key"
@@ -6941,13 +6900,11 @@ modify_protocol_config() {
         echo "${sel_tag}:${chosen_cert_type}" >> /var/Sing-Box-DuolaD/proto_certs.log
       fi
       
-      if [[ "$sel_var" == "tr_tls" || "$sel_var" == "hy2" || "$sel_var" == "tu" || "$sel_var" == "an" || "$sel_var" == "tr_h2_tls" ]]; then
-        local cpath="/var/Sing-Box-DuolaD/${chosen_cert_type}_cert.pem"
-        local kpath="/var/Sing-Box-DuolaD/${chosen_cert_type}_private.key"
-        jq --arg cert "$cpath" --arg key "$kpath" \
-           '.inbounds[0].tls.certificate_path = $cert | .inbounds[0].tls.key_path = $key' \
-           "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
-      fi
+      local cpath="/var/Sing-Box-DuolaD/${chosen_cert_type}_cert.pem"
+      local kpath="/var/Sing-Box-DuolaD/${chosen_cert_type}_private.key"
+      jq --arg cert "$cpath" --arg key "$kpath" \
+         '.inbounds[0].tls.certificate_path = $cert | .inbounds[0].tls.key_path = $key' \
+         "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
       
       config_changed=true
       blue "该协议所绑定的 SSL 证书类型已成功切换为: $chosen_cert_type"
