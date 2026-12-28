@@ -6678,13 +6678,20 @@ modify_protocol_config() {
       local public_key=$(echo "$reality_keys" | awk '/PublicKey/{print $NF}' | tr -d '"')
       local short_id=$(openssl rand -hex 8)
       init_reality_fps
-      jq --arg priv "$private_key" --arg pub "$public_key" --arg sid "$short_id" \
-         '.inbounds[0].tls.reality.private_key = $priv | .inbounds[0].tls.reality.short_id = [$sid]' \
-         "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
+      # 两种 Reality 协议共用同一个公钥和 short_id，必须一起更换，否则另一个会认证失败
+      local re_file
+      for re_file in "$SBFOLDER/conf/vless-reality-sb.json" "$SBFOLDER/conf/vless-h2-reality-sb.json"; do
+        [[ -f "$re_file" ]] || continue
+        jq --arg priv "$private_key" --arg sid "$short_id" \
+           '.inbounds[0].tls.reality.private_key = $priv | .inbounds[0].tls.reality.short_id = [$sid]' \
+           "$re_file" > /tmp/tmp.json && mv /tmp/tmp.json "$re_file"
+      done
       echo "$private_key" > "$SBFOLDER/reality_private.key"
       echo "$public_key" > "$SBFOLDER/public.key"
       config_changed=true
       blue "Reality 密钥对更换完成！"
+      [[ -f "$SBFOLDER/conf/vless-reality-sb.json" && -f "$SBFOLDER/conf/vless-h2-reality-sb.json" ]] && \
+        yellow "两种 Reality 协议共用密钥，已同时更换，请重新导入这两个节点"
       yellow "私钥: $private_key"
       yellow "公钥: $public_key"
       ;;
