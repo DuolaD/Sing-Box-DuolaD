@@ -406,26 +406,81 @@ set_proto_mode() {
   echo "${tag}:${mode}" >> /var/Sing-Box-DuolaD/proto_mode.log
 }
 
+# --- Reality 密钥交换方式与客户端指纹 ---
+# 按协议保存 (vl_re / vl_h2_re)；没有记录的旧安装视为 x25519，保持原有的节点配置
+get_reality_kex() {
+  local kex=$(cat "$SBFOLDER/reality_kex_${1:-vl_re}.txt" 2>/dev/null | tr -d ' \n\r')
+  [[ "$kex" == "x25519mlkem768" ]] || kex="x25519"
+  echo "$kex"
+}
+
+reality_kex_name() {
+  [[ "$1" == "x25519mlkem768" ]] && echo "X25519MLKEM768 (抗量子)" || echo "X25519 (传统)"
+}
+
+# Edge 指纹不带 X25519MLKEM768，只用于 x25519
+reality_fp_pool() {
+  if [[ "$(get_reality_kex "$1")" == "x25519mlkem768" ]]; then
+    echo "firefox safari"
+  else
+    echo "firefox edge safari"
+  fi
+}
+
+# 为指定协议随机选择指纹，并避开另一个 Reality 协议正在使用的指纹
+roll_reality_fp() {
+  local tag="${1:-vl_re}" other="vl_h2_re" fp
+  [[ "$tag" == "vl_h2_re" ]] && other="vl_re"
+  local other_fp=$(cat "$SBFOLDER/reality_fp_${other}.txt" 2>/dev/null | tr -d ' \n\r')
+  local pool=()
+  for fp in $(reality_fp_pool "$tag"); do
+    [[ "$fp" != "$other_fp" ]] && pool+=("$fp")
+  done
+  echo "${pool[$((RANDOM % ${#pool[@]}))]}" > "$SBFOLDER/reality_fp_${tag}.txt"
+}
+
 init_reality_fps() {
-  local fps=("firefox" "edge" "safari")
-  local r1=$((RANDOM % 3))
-  local r2=$(((r1 + 1 + RANDOM % 2) % 3))
-  echo "${fps[$r1]}" > "$SBFOLDER/reality_fp_vl_re.txt"
-  echo "${fps[$r2]}" > "$SBFOLDER/reality_fp_vl_h2_re.txt"
+  rm -f "$SBFOLDER/reality_fp_vl_re.txt" "$SBFOLDER/reality_fp_vl_h2_re.txt"
+  roll_reality_fp "vl_re"
+  roll_reality_fp "vl_h2_re"
 }
 
 get_reality_fp() {
   local tag="${1:-vl_re}"
   local file="$SBFOLDER/reality_fp_${tag}.txt"
-  local fp=""
-  if [[ -f "$file" ]]; then
-    fp=$(cat "$file" 2>/dev/null | tr -d ' \n\r')
-  fi
-  if [[ "$fp" != "firefox" && "$fp" != "edge" && "$fp" != "safari" ]]; then
-    init_reality_fps
+  local fp=$(cat "$file" 2>/dev/null | tr -d ' \n\r')
+  if [[ -z "$fp" || " $(reality_fp_pool "$tag") " != *" $fp "* ]]; then
+    roll_reality_fp "$tag"
     fp=$(cat "$file" 2>/dev/null | tr -d ' \n\r')
   fi
   echo "$fp"
+}
+
+set_reality_kex() {
+  echo "$2" > "$SBFOLDER/reality_kex_$1.txt"
+  roll_reality_fp "$1"
+}
+
+# 结果写入 reality_kex；$1 为协议名称
+select_reality_kex() {
+  local kex_choice
+  echo
+  green "请选择 $1 的密钥交换方式："
+  yellow "1：X25519MLKEM768 (抗量子，回车默认)"
+  echo "   优点：可防止流量被录下后，将来遭量子计算机破解；握手更接近新版浏览器"
+  echo "   缺点：握手包较大，少数网络或中转可能连不上；需要较新的客户端，伪装网站也要支持，否则会自动改用 X25519"
+  yellow "2：X25519 (传统)"
+  echo "   优点：握手包较小，兼容旧客户端和对大握手包敏感的网络"
+  echo "   缺点：不能抵御将来的量子计算机破解；新版 Xray 服务端已不接受这种方式"
+  while true; do
+    readp "请选择【1-2】:" kex_choice
+    case "$kex_choice" in
+      ""|1) reality_kex="x25519mlkem768"; break ;;
+      2) reality_kex="x25519"; break ;;
+      *) red "输入错误，请重新选择" ;;
+    esac
+  done
+  blue "已选择密钥交换方式：$(reality_kex_name "$reality_kex")"
 }
 
 generate_self_signed_cert() {
@@ -3410,6 +3465,8 @@ $indented_cert"
   # 1. VLESS Reality
   if [[ -n "$port_vl_re" ]]; then
     local re_fp=$(get_reality_fp "vl_re")
+    local cl_re_kex=""
+    [[ "$(get_reality_kex "vl_re")" == "x25519mlkem768" ]] && cl_re_kex=$'\n    support-x25519mlkem768: true'
     local servers_list=$(resolve_servers "$port_vl_re" "$server_ipcl")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -3429,7 +3486,7 @@ $indented_cert"
   servername: $vl_name
   reality-opts:
     public-key: $public_key
-    short-id: $short_id
+    short-id: $short_id$cl_re_kex
   client-fingerprint: $re_fp"
       add_clash_proxy "vless-reality${suffix}" "vless" "$s_addr" "$port_vl_re" "$cl_vl_re_opts"
     done
@@ -3926,6 +3983,8 @@ $cl_tls_caddy
   # VLESS-HTTP2-REALITY
   if [[ -n "$port_vl_h2_re" ]]; then
     local re_fp=$(get_reality_fp "vl_h2_re")
+    local cl_re_kex=""
+    [[ "$(get_reality_kex "vl_h2_re")" == "x25519mlkem768" ]] && cl_re_kex=$'\n    support-x25519mlkem768: true'
     local servers_list=$(resolve_servers "$port_vl_h2_re" "$server_ipcl")
     for s_info in $servers_list; do
       local s_type=$(echo "$s_info" | cut -d'|' -f1)
@@ -3942,7 +4001,7 @@ $cl_tls_caddy
   servername: $vl_name
   reality-opts:
     public-key: $public_key
-    short-id: $short_id
+    short-id: $short_id$cl_re_kex
   client-fingerprint: $re_fp
   h2-opts:
     host:
@@ -6416,6 +6475,9 @@ modify_protocol_config() {
     echo "${opt_num}：更换 Reality 密钥对"
     map_opts+=("reality_keys")
     opt_num=$((opt_num+1))
+    echo "${opt_num}：更改密钥交换方式 (当前: $(reality_kex_name "$(get_reality_kex "$sel_var")"))"
+    map_opts+=("reality_kex")
+    opt_num=$((opt_num+1))
   fi
 
   if $is_ss; then
@@ -6625,6 +6687,20 @@ modify_protocol_config() {
       blue "Reality 密钥对更换完成！"
       yellow "私钥: $private_key"
       yellow "公钥: $public_key"
+      ;;
+
+    reality_kex)
+      local reality_kex=""
+      select_reality_kex "$sel_name"
+      if [[ "$reality_kex" == "$(get_reality_kex "$sel_var")" ]]; then
+        yellow "密钥交换方式没有变化"
+      else
+        # 只影响客户端配置，服务端会自动协商，不需要重启
+        set_reality_kex "$sel_var" "$reality_kex"
+        sbshare > /dev/null 2>&1
+        blue "密钥交换方式修改完成，客户端指纹已更新为: $(get_reality_fp "$sel_var")"
+        yellow "请重新导入节点或订阅配置后生效"
+      fi
       ;;
 
     ss_password)
@@ -7072,6 +7148,9 @@ add_protocol() {
         short_id=$(openssl rand -hex 8)
         init_reality_fps
       fi
+      local reality_kex=""
+      select_reality_kex "$sel_name"
+      set_reality_kex "$sel_var" "$reality_kex"
     fi
 
     if [[ "$sel_var" == "vl_ws_tls" || "$sel_var" == "vl_hu_tls" || "$sel_var" == "vl_h2_tls" || \
@@ -11936,6 +12015,10 @@ installsingbox() {
     echo "$private_key" > "$SBFOLDER/reality_private.key"
     echo "$public_key" > "$SBFOLDER/public.key"
     short_id=$(openssl rand -hex 8)
+    local reality_kex=""
+    select_reality_kex "Reality"
+    echo "$reality_kex" > "$SBFOLDER/reality_kex_vl_re.txt"
+    echo "$reality_kex" > "$SBFOLDER/reality_kex_vl_h2_re.txt"
     init_reality_fps
   fi
   
