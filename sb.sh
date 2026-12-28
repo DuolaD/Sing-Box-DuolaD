@@ -1264,7 +1264,6 @@ inssbjsonser() {
     ],
     "transport": {
       "type": "http",
-      "host": ["'"${ym_domain}"'"],
       "path": "/'"${uuid_vm_h2_tls}"'"
     },
     "tls": {
@@ -1288,7 +1287,6 @@ inssbjsonser() {
     ],
     "transport": {
       "type": "http",
-      "host": ["'"${ym_domain}"'"],
       "path": "/'"${uuid_vl_h2}"'"
     },
     "tls": {
@@ -1312,7 +1310,6 @@ inssbjsonser() {
     ],
     "transport": {
       "type": "http",
-      "host": ["'"${ym_domain}"'"],
       "path": "/'"${uuid_tr_h2_tls}"'"
     },
     "tls": {
@@ -1336,7 +1333,6 @@ inssbjsonser() {
     ],
     "transport": {
       "type": "http",
-      "host": ["'"${ym_vl_re:-www.samsung.com}"'"],
       "path": "/'"${uuid_vl_h2_re}"'"
     },
     "tls": {
@@ -2359,6 +2355,26 @@ warp_health_config() {
     '{experimental: {clash_api: {external_controller: $addr, secret: $secret}}}'
 }
 
+# 旧版的 H2 入站只接受安装时的域名，换证书或伪装域名后链接会失效；连接仍由路径和 UUID (或密码) 验证，不需要再限制域名
+migrate_h2_host() {
+  local tag file changed=false
+  for tag in vless-h2-tls-sb vmess-h2-tls-sb trojan-h2-tls-sb vless-h2-reality-sb; do
+    file="$SBFOLDER/conf/${tag}.json"
+    jq -e '.inbounds[0].transport.host != null' "$file" >/dev/null 2>&1 || continue
+    jq 'del(.inbounds[0].transport.host)' "$file" > "$file.tmp" && cat "$file.tmp" > "$file" && changed=true
+    rm -f "$file.tmp"
+  done
+  $changed || return 0
+  strip_json_comments "$SBFOLDER/sb.json" >/dev/null
+  # 只重启正在运行的 sing-box
+  if command -v apk >/dev/null 2>&1; then
+    rc-service sing-box status 2>/dev/null | grep -q "started" && rc-service sing-box restart >/dev/null 2>&1
+  else
+    systemctl is-active --quiet sing-box 2>/dev/null && systemctl restart sing-box >/dev/null 2>&1
+  fi
+  return 0
+}
+
 sync_configs_from_sb_json() {
   if [ -f "$SBFOLDER/sb.json" ]; then
     local clean_json=$(sed 's|^\s*//.*||g; s|[ \t]\+//.*||g' "$SBFOLDER/sb.json")
@@ -3169,14 +3185,12 @@ resvmess_h2_tls() {
 
   local p_vm_h2="$port_vm_h2_tls"
   local s_ip_h2="$server_ip"
-  local h2_sni="$ym_domain"
+  local h2_sni="$tls_sni"
   if $caddy_active; then
     p_vm_h2="443"
     local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$ym_domain" ]]; then
-      s_ip_h2="$ym_domain"
-    elif [[ "$cert_type" == "ip" ]]; then
-      h2_sni="$server_ip"
+    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+      s_ip_h2="$tls_sni"
     fi
   fi
 
@@ -3185,9 +3199,9 @@ resvmess_h2_tls() {
     local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
     local s_v4_h2="$v4_addr"
     local s_v6_h2="[$v6_addr]"
-    if $caddy_active && [[ "$cert_type" == "domain" && -n "$ym_domain" ]]; then
-      s_v4_h2="$ym_domain"
-      s_v6_h2="$ym_domain"
+    if $caddy_active && [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+      s_v4_h2="$tls_sni"
+      s_v6_h2="$tls_sni"
     fi
     local vm_h2_link_v4="vmess://$(echo '{"add":"'$s_v4_h2'","aid":"0","host":"'$h2_sni'","id":"'$uuid_vm_h2_tls'","net":"h2","path":"'$uuid_vm_h2_tls'","port":"'$p_vm_h2'","ps":"vm-h2-tls-'$hostname'-IPV4","tls":"tls","sni":"'$h2_sni'","type":"none","v":"2"}' | base64 -w 0)"
     local vm_h2_link_v6="vmess://$(echo '{"add":"'$s_v6_h2'","aid":"0","host":"'$h2_sni'","id":"'$uuid_vm_h2_tls'","net":"h2","path":"'$uuid_vm_h2_tls'","port":"'$p_vm_h2'","ps":"vm-h2-tls-'$hostname'-IPV6","tls":"tls","sni":"'$h2_sni'","type":"none","v":"2"}' | base64 -w 0)"
@@ -3226,14 +3240,12 @@ resvless_h2_tls() {
 
   local p_vl_h2="$port_vl_h2_tls"
   local s_ip_h2="$server_ip"
-  local h2_sni="$ym_domain"
+  local h2_sni="$tls_sni"
   if $caddy_active; then
     p_vl_h2="443"
     local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$ym_domain" ]]; then
-      s_ip_h2="$ym_domain"
-    elif [[ "$cert_type" == "ip" ]]; then
-      h2_sni="$server_ip"
+    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+      s_ip_h2="$tls_sni"
     fi
   fi
 
@@ -3242,9 +3254,9 @@ resvless_h2_tls() {
     local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
     local s_v4_h2="$v4_addr"
     local s_v6_h2="[$v6_addr]"
-    if $caddy_active && [[ "$cert_type" == "domain" && -n "$ym_domain" ]]; then
-      s_v4_h2="$ym_domain"
-      s_v6_h2="$ym_domain"
+    if $caddy_active && [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+      s_v4_h2="$tls_sni"
+      s_v6_h2="$tls_sni"
     fi
     local vl_h2_link_v4="vless://$uuid_vl_h2@$s_v4_h2:$p_vl_h2?encryption=none&security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_vl_h2}&${vl_tls_params}#vl-h2-tls-$hostname-IPV4"
     local vl_h2_link_v6="vless://$uuid_vl_h2@$s_v6_h2:$p_vl_h2?encryption=none&security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_vl_h2}&${vl_tls_params}#vl-h2-tls-$hostname-IPV6"
@@ -3279,14 +3291,12 @@ restrojan_h2_tls() {
 
   local p_tr_h2="$port_tr_h2_tls"
   local s_ip_h2="$server_ip"
-  local h2_sni="$ym_domain"
+  local h2_sni="$tls_sni"
   if $caddy_active; then
     p_tr_h2="443"
     local cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null || echo "self")
-    if [[ "$cert_type" == "domain" && -n "$ym_domain" ]]; then
-      s_ip_h2="$ym_domain"
-    elif [[ "$cert_type" == "ip" ]]; then
-      h2_sni="$server_ip"
+    if [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+      s_ip_h2="$tls_sni"
     fi
   fi
 
@@ -3295,9 +3305,9 @@ restrojan_h2_tls() {
     local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
     local s_v4_h2="$v4_addr"
     local s_v6_h2="[$v6_addr]"
-    if $caddy_active && [[ "$cert_type" == "domain" && -n "$ym_domain" ]]; then
-      s_v4_h2="$ym_domain"
-      s_v6_h2="$ym_domain"
+    if $caddy_active && [[ "$cert_type" == "domain" && -n "$tls_sni" ]]; then
+      s_v4_h2="$tls_sni"
+      s_v6_h2="$tls_sni"
     fi
     local tr_h2_link_v4="trojan://$uuid_tr_h2_tls@$s_v4_h2:$p_tr_h2?security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_tr_h2_tls}#tr-h2-tls-$hostname-IPV4"
     local tr_h2_link_v6="trojan://$uuid_tr_h2_tls@$s_v6_h2:$p_tr_h2?security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_tr_h2_tls}#tr-h2-tls-$hostname-IPV6"
@@ -12401,5 +12411,6 @@ if [ -f "$SBFOLDER/sb.json" ]; then
   sync_argo_temp
   repair_caddy_self_cert
   migrate_cert_renewal
+  migrate_h2_host
 fi
 sb
