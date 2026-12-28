@@ -121,8 +121,11 @@ install_dependencies() {
         systemctl start iptables >/dev/null 2>&1
       fi
       
-      if [[ -z $vi ]]; then
-        apt install iputils-ping iproute2 systemctl -y >/dev/null 2>&1
+      # 精简系统可能缺少这些命令。systemctl 包是给没有 systemd 的容器用的替代品，与 systemd 冲突，已有 systemctl 时不能安装
+      if [ -x "$(command -v apt-get)" ]; then
+        command -v ping >/dev/null 2>&1 || apt-get install -y iputils-ping
+        command -v ip >/dev/null 2>&1 || apt-get install -y iproute2
+        command -v systemctl >/dev/null 2>&1 || apt-get install -y systemctl
       fi
     fi
     
