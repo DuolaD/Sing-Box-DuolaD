@@ -1587,6 +1587,30 @@ get_free_acme_port() {
 }
 
 # --- Caddy Helper Functions ---
+# 旧版安装时没有生成 self_cert.pem，用当前的自签证书补上，证书指纹不变
+restore_self_cert() {
+  [[ -s /var/Sing-Box-DuolaD/self_cert.pem && -s /var/Sing-Box-DuolaD/self_private.key ]] && return 1
+  [[ "$(cat /var/Sing-Box-DuolaD/cert_type.log 2>/dev/null)" == "self" ]] || return 1
+  [[ -s /var/Sing-Box-DuolaD/cert.pem && -s /var/Sing-Box-DuolaD/private.key ]] || return 1
+  cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/self_cert.pem && \
+  cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/self_private.key
+}
+
+# 恢复因缺少自签证书而启动失败的 Caddy；用户主动停止服务时不会启动
+repair_caddy_self_cert() {
+  [[ -f /usr/local/bin/caddy ]] || return 0
+  grep -q "/self_cert.pem" /etc/caddy/Caddyfile 2>/dev/null || return 0
+  local restored=false
+  restore_self_cert && restored=true
+  if command -v apk >/dev/null 2>&1; then
+    if $restored && rc-service sing-box status 2>/dev/null | grep -q "started"; then
+      rc-service caddy restart >/dev/null 2>&1
+    fi
+  elif systemctl is-failed --quiet caddy 2>/dev/null && systemctl is-active --quiet sing-box 2>/dev/null; then
+    systemctl restart caddy >/dev/null 2>&1
+  fi
+}
+
 write_caddyfile() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
   
@@ -1655,6 +1679,7 @@ EOF
 
   # 1. Self-signed block
   if [[ -n "$group_self_proxies" ]]; then
+    restore_self_cert
     cat >> /etc/caddy/Caddyfile <<EOF
 
 :443 {
@@ -1735,6 +1760,9 @@ setup_caddy_cert() {
     local self_dom=$(get_self_domain)
     blue "正在生成自签证书 (伪装域名: $self_dom)..."
     generate_self_signed_cert /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/cert.pem "$self_dom"
+    # Caddy 使用独立的自签证书文件，每次生成后都要同步
+    cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/self_cert.pem
+    cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/self_private.key
     cp -f /var/Sing-Box-DuolaD/private.key "$SBFOLDER/private.key" 2>/dev/null
     cp -f /var/Sing-Box-DuolaD/cert.pem "$SBFOLDER/cert.pem" 2>/dev/null
     cp -f /var/Sing-Box-DuolaD/ca.pem "$SBFOLDER/ca.pem" 2>/dev/null
@@ -5919,8 +5947,6 @@ ssl_deploy_menu() {
       echo "$new_self_dom" > /var/Sing-Box-DuolaD/self_domain.log
       
       setup_caddy_cert
-      cp -f /var/Sing-Box-DuolaD/cert.pem /var/Sing-Box-DuolaD/self_cert.pem
-      cp -f /var/Sing-Box-DuolaD/private.key /var/Sing-Box-DuolaD/self_private.key
       config_apply_cert "self"
       
       local check_self_usage=false
@@ -12280,5 +12306,6 @@ if [ -f "$SBFOLDER/sb.json" ]; then
   migrate_warp_health
   sync_health_service
   sync_argo_temp
+  repair_caddy_self_cert
 fi
 sb
