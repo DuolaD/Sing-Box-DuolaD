@@ -5290,55 +5290,23 @@ changeip() {
 }
 
 # --- Change Warp Wireguard settings ---
+# 注册独立的 WARP 账户，写入 pvk / v6 / res；注册失败时返回 1，并保持这三个变量不变
 warpwg() {
-  warpcode() {
-    reg() {
-      keypair=$(openssl genpkey -algorithm X25519 | openssl pkey -text -noout)
-      private_key=$(echo "$keypair" | awk '/priv:/{flag=1; next} /pub:/{flag=0} flag' | tr -d '[:space:]' | xxd -r -p | base64)
-      public_key=$(echo "$keypair" | awk '/pub:/{flag=1} flag' | tr -d '[:space:]' | xxd -r -p | base64)
-      response=$(curl -sL --tlsv1.3 --connect-timeout 3 --max-time 5 \
-        -X POST 'https://api.cloudflareclient.com/v0a2158/reg' \
-        -H 'CF-Client-Version: a-7.21-0721' \
-        -H 'Content-Type: application/json' \
-        -d '{
-          "key": "'"$public_key"'",
-          "tos": "'"$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')"'"
-        }')
-      if [ -z "$response" ]; then
-        return 1
-      fi
-      echo "$response" | python3 -m json.tool 2>/dev/null | sed "/\"account_type\"/i\         \"private_key\": \"$private_key\","
-    }
-    reserved() {
-      reserved_str=$(echo "$warp_info" | grep 'client_id' | cut -d\" -f4)
-      reserved_hex=$(echo "$reserved_str" | base64 -d | xxd -p)
-      reserved_dec=$(echo "$reserved_hex" | fold -w2 | while read HEX; do printf '%d ' "0x${HEX}"; done | awk '{print "["$1", "$2", "$3"]"}')
-      echo -e "{\n    \"reserved_dec\": $reserved_dec,"
-      echo -e "    \"reserved_hex\": \"0x$reserved_hex\","
-      echo -e "    \"reserved_str\": \"$reserved_str\"\n}"
-    }
-    result() {
-      echo "$warp_reserved" | grep -P "reserved" | sed "s/ //g" | sed 's/:"/: "/g' | sed 's/:\[/: \[/g' | sed 's/\([0-9]\+\),\([0-9]\+\),\([0-9]\+\)/\1, \2, \3/' | sed 's/^"/    "/g' | sed 's/"$/",/g'
-      echo "$warp_info" | grep -P "(private_key|public_key|\"v4\": \"172.16.0.2\"|\"v6\": \"2)" | sed "s/ //g" | sed 's/:"/: "/g' | sed 's/^"/    "/g'
-      echo "}"
-    }
-    warp_info=$(reg) 
-    warp_reserved=$(reserved) 
-    result
-  }
-  output=$(warpcode)
-  if ! echo "$output" 2>/dev/null | grep -w "private_key" > /dev/null; then
-    v6="2606:4700:110:860e:738f:b37:f15:d38d"
-    pvk="g9I2sgUH6OCbIBTehkEfVEnuvInHYZvPOFhWchMLSc4="
-    res="[33,217,129]"
-  else
-    pvk=$(echo "$output" | sed -n 4p | awk '{print $2}' | tr -d ' "' | sed 's/.$//')
-    v6=$(echo "$output" | sed -n 7p | awk '{print $2}' | tr -d ' "')
-    res=$(echo "$output" | sed -n 1p | awk -F":" '{print $NF}' | tr -d ' ' | sed 's/.$//')
-  fi
-  blue "Private_key私钥：$pvk"
-  blue "IPV6地址：$v6"
-  blue "reserved值：$res"
+  local key_der priv pub response new_v6 client_id new_res
+  key_der=$(openssl genpkey -algorithm X25519 -outform DER 2>/dev/null | base64 | tr -d '\n')
+  priv=$(echo "$key_der" | base64 -d | tail -c 32 | base64)
+  pub=$(echo "$key_der" | base64 -d | openssl pkey -inform DER -pubout -outform DER 2>/dev/null | tail -c 32 | base64)
+  [ ${#priv} -eq 44 ] && [ ${#pub} -eq 44 ] || return 1
+  response=$(curl -sL --tlsv1.3 --connect-timeout 5 --max-time 10 \
+    -X POST 'https://api.cloudflareclient.com/v0a2158/reg' \
+    -H 'CF-Client-Version: a-7.21-0721' \
+    -H 'Content-Type: application/json' \
+    -d '{"key": "'"$pub"'", "tos": "'"$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')"'"}')
+  new_v6=$(echo "$response" | jq -r '.config.interface.addresses.v6 // empty' 2>/dev/null)
+  client_id=$(echo "$response" | jq -r '.config.client_id // empty' 2>/dev/null)
+  new_res=$(echo "$client_id" | base64 -d 2>/dev/null | od -An -tu1 | awk 'NF == 3 {print "[" $1 "," $2 "," $3 "]"}')
+  [ -n "$new_v6" ] && [ -n "$new_res" ] || return 1
+  pvk="$priv" v6="$new_v6" res="$new_res"
 }
 
 test_warp_204() {
@@ -5583,11 +5551,27 @@ changewg() {
   yellow "0: 返回上层"
   readp "请选择【0-4】:" menu
   if [ "$menu" = "1" ]; then
-    green "最新随机生成普通 WARP-WireGuard 账户如下"
-    warpwg
+    local reg_ok=1
+    if warpwg; then
+      green "最新随机生成普通 WARP-WireGuard 账户如下"
+      blue "Private_key私钥：$pvk"
+      blue "IPV6地址：$v6"
+      blue "reserved值：$res"
+    else
+      reg_ok=0
+      red "WARP 账户注册失败，可稍后重试，或手动输入已有账户 (Private_key 直接回车则取消)"
+    fi
     echo
     readp "输入自定义 Private_key:" menu_key
-    [ -z "$menu_key" ] && menu_key=$pvk
+    if [ -z "$menu_key" ]; then
+      if [ "$reg_ok" = 0 ]; then
+        yellow "已取消，账户保持不变"
+        sleep 2
+        changewg
+        return
+      fi
+      menu_key=$pvk
+    fi
     readp "输入自定义 IPv6 地址:" menu_ip
     [ -z "$menu_ip" ] && menu_ip=$v6
     readp "输入自定义 Reserved 值 (格式：数字,数字,数字)，如无值则回车跳过:" menu_res
@@ -11860,6 +11844,12 @@ installsingbox() {
   res="[33,217,129]"
   
   detect_network_settings
+  # 每台服务器使用独立的 WARP 账户，注册失败时才使用上面的公共账户
+  if warpwg; then
+    green "已注册独立的 WARP 账户"
+  else
+    yellow "WARP 账户注册失败，暂时使用公共账户，可稍后在 WARP WireGuard 设置中更换"
+  fi
   inssbjsonser
   sbservice
   caddyservice
