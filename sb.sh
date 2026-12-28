@@ -7594,30 +7594,44 @@ probe_warp() {
   return 1
 }
 
-# 依次更换 WARP 官方对端的端口；用户自定义的对端或端口保持不变
-rotate_warp_port() {
-  local addr port next f
+# 依次更换 WARP 官方对端的地址与端口；用户自定义的对端或端口保持不变
+# 官方域名先换成固定 IP，避开域名解析故障；之后每个端口依次尝试 IPv4 和 IPv6 (只用服务器可用的)
+rotate_warp_peer() {
+  local v4=162.159.192.1 v6=2606:4700:d0::a29f:c001 has_v4="" has_v6=""
+  local addr port new_addr new_port f
   read -r addr port < <(jq -r '.endpoints[]? | select(.tag == "warp-out") | "\(.peers[0].address) \(.peers[0].port)"' "$base/config.json" 2>/dev/null)
   case "$addr" in
-    engage.cloudflareclient.com|162.159.192.*|162.159.193.*|2606:4700:d0::*) ;;
+    engage.cloudflareclient.com|"$v4"|"$v6") ;;
     *) return ;;
   esac
   case "$port" in
-    2408) next=4500 ;;
-    4500) next=500 ;;
-    500) next=1701 ;;
-    1701) next=2408 ;;
+    2408) new_port=4500 ;;
+    4500) new_port=500 ;;
+    500) new_port=1701 ;;
+    1701) new_port=2408 ;;
     *) return ;;
   esac
+  curl -4sm5 -o /dev/null https://1.1.1.1/cdn-cgi/trace && has_v4=1
+  curl -6sm5 -o /dev/null 'https://[2606:4700:4700::1111]/cdn-cgi/trace' && has_v6=1
+  new_addr="$addr"
+  if [ "$addr" = "$v4" ] && [ -n "$has_v6" ]; then
+    new_addr="$v6"
+    # 同一端口还没试过 IPv6，先不换端口
+    [ -n "$has_v4" ] && new_port="$port"
+  elif [ -n "$has_v4" ]; then
+    new_addr="$v4"
+  elif [ -n "$has_v6" ]; then
+    new_addr="$v6"
+  fi
   for f in config.json config10.json config11.json sb.json; do
     [ -f "$base/$f" ] || continue
-    if jq --argjson p "$next" '(.endpoints[]? | select(.tag == "warp-out") | .peers[0].port) = $p' "$base/$f" > "$base/$f.tmp" 2>/dev/null; then
+    if jq --arg a "$new_addr" --argjson p "$new_port" '(.endpoints[]? | select(.tag == "warp-out") | .peers[0]) |= (.address = $a | .port = $p)' "$base/$f" > "$base/$f.tmp" 2>/dev/null; then
       mv -f "$base/$f.tmp" "$base/$f"
     else
       rm -f "$base/$f.tmp"
     fi
   done
-  event "$1" "对端端口已由 $port 改为 $next"
+  event "$1" "对端已由 $addr 端口 $port 改为 $new_addr 端口 $new_port"
 }
 
 server_online() {
@@ -7673,8 +7687,8 @@ check_instance() {
     [ "$restarts" -ge 3 ] && need=10
     # 重启 sing-box 会中断所有连接：WARP 出口重启 3 次仍未恢复后，约 20 分钟才再试一次
     [ "$type" = warp-out ] && [ "$restarts" -ge 3 ] && need=30
-    # 前两次只换一条新连接，仍不通再换对端端口
-    [ "$type" = warp-out ] && [ "$fails" -ge "$need" ] && [ "$restarts" -ge 2 ] && rotate_warp_port "$tag"
+    # 前两次只换一条新连接，仍不通再换官方对端的地址与端口
+    [ "$type" = warp-out ] && [ "$fails" -ge "$need" ] && [ "$restarts" -ge 2 ] && rotate_warp_peer "$tag"
     if [ "$fails" -ge "$need" ] && restart_instance "$port" "$type"; then
       fails=0 restarts=$((restarts + 1))
       event "$tag" "连续 $need 次不通，已自动重启 (第 $restarts 次)"
