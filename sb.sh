@@ -5557,6 +5557,7 @@ changewg() {
       blue "Private_key私钥：$pvk"
       blue "IPV6地址：$v6"
       blue "reserved值：$res"
+      yellow "以下三项直接回车即使用这个新账户"
     else
       reg_ok=0
       red "WARP 账户注册失败，可稍后重试，或手动输入已有账户 (Private_key 直接回车则取消)"
@@ -5573,14 +5574,23 @@ changewg() {
       menu_key=$pvk
     fi
     readp "输入自定义 IPv6 地址:" menu_ip
-    [ -z "$menu_ip" ] && menu_ip=$v6
-    readp "输入自定义 Reserved 值 (格式：数字,数字,数字)，如无值则回车跳过:" menu_res
+    if [ -z "$menu_ip" ]; then
+      [ "$menu_key" = "$pvk" ] && menu_ip=$v6 || menu_ip=$wgipv6
+    fi
+    readp "输入自定义 Reserved 值 (格式：数字,数字,数字)，回车则使用新账户的值，自定义账户则为 0,0,0:" menu_res
+    menu_res=$(echo "$menu_res" | tr -d '[] ')
     if [ -z "$menu_res" ]; then
-      menu_res="0,0,0"
+      [ "$menu_key" = "$pvk" ] && menu_res=$(echo "$res" | tr -d '[]') || menu_res="0,0,0"
+    fi
+    if ! jq -en --arg r "$menu_res" '$r | test("^[0-9]+,[0-9]+,[0-9]+$") and (split(",") | all(.[]; tonumber <= 255))' >/dev/null 2>&1; then
+      red "Reserved 值格式错误，账户保持不变"
+      sleep 2
+      changewg
+      return
     fi
     
     # Use JQ for clean and robust updates on sb.json
-    jq --arg key "$menu_key" --arg ip "$menu_ip/128" --argjson res "[$menu_res]" \
+    jq --arg key "$menu_key" --arg ip "$menu_ip/128" --argjson res "$(jq -cn --arg r "$menu_res" '$r | split(",") | map(tonumber)')" \
        '(if any(.endpoints[]?; .tag == "warp-out") then (.endpoints[] | select(.tag == "warp-out")) else (.endpoints[] | select(.type == "wireguard")) end) |= (.private_key = $key | .address[1] = $ip | .peers[0].reserved = $res)' \
        "$SBFOLDER/sb.json" > /tmp/sb.json && mv /tmp/sb.json "$SBFOLDER/sb.json"
         
