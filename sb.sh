@@ -459,6 +459,18 @@ is_tls_proto() {
   [[ " ${TLS_PROTO_TAGS[*]} " == *" $1 "* ]]
 }
 
+# 询问可反代的协议使用哪种传输模式；选择 Caddy 443 反代时返回 0
+ask_caddy_mode() {
+  local mode_choice
+  echo
+  green "请选择 WS、HTTPUpgrade 和 H2 (TLS) 协议的传输模式："
+  yellow "1：经过 Caddy 443 反代，这些协议共用 443 端口 (回车默认)"
+  yellow "2：直连 Sing-Box，每个协议使用各自的端口，不需要 Caddy"
+  blue "之后可以在【修改现有协议配置】中为每个协议单独切换"
+  readp "请选择传输模式【1-2】:" mode_choice
+  [[ "$mode_choice" != "2" ]]
+}
+
 # 参数中的协议是否有任何一个已选用 (use_xxx=true)
 any_proto_selected() {
   local i use
@@ -7609,6 +7621,9 @@ add_protocol() {
       yellow "\n检测到端口 443 已被其他程序占用，新增的协议将直连 Sing-Box。"
       need_caddy_any=false
       new_mode="direct"
+    elif ! ask_caddy_mode; then
+      need_caddy_any=false
+      new_mode="direct"
     fi
     # 先记下已有协议的传输模式，否则安装 Caddy 后无法区分
     repair_proto_modes
@@ -12378,7 +12393,7 @@ installsingbox() {
       fi
     else
       if $need_tls_caddy; then
-        use_caddy=true
+        ask_caddy_mode && use_caddy=true
       fi
     fi
     
