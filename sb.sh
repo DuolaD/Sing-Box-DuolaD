@@ -406,8 +406,68 @@ set_proto_mode() {
   echo "${tag}:${mode}" >> /var/Sing-Box-DuolaD/proto_mode.log
 }
 
-# 可以经过 Caddy 443 反代的协议
-CADDY_PROTO_TAGS=("vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-h2-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb")
+# 全部协议，每行依次为：标签 (tag)、变量后缀 (use_xxx)、TLS 类型、显示名称；行的顺序就是菜单编号
+#   caddy：使用 TLS 证书，可以经过 Caddy 443 反代
+#   tls：  使用 TLS 证书，只能直连
+#   none： 不使用 TLS 证书
+PROTO_TABLE="
+  vless-reality-sb       vl_re        none    VLESS-Reality
+  vless-ws-tls-sb        vl_ws_tls    caddy   VLESS-WS-TLS
+  vless-hu-tls-sb        vl_hu_tls    caddy   VLESS-HTTPUpgrade-TLS
+  vless-h2-tls-sb        vl_h2_tls    caddy   VLESS-H2-TLS
+  vless-h2-reality-sb    vl_h2_re     none    VLESS-HTTP2-REALITY
+  vmess-ws-sb            vm_ws        none    VMess-WS
+  vmess-ws-tls-sb        vm_ws_tls    caddy   VMess-WS-TLS
+  vmess-hu-tls-sb        vm_hu_tls    caddy   VMess-HTTPUpgrade-TLS
+  vmess-tcp-sb           vm_tcp       none    VMess-TCP
+  vmess-http-sb          vm_http      none    VMess-HTTP
+  vmess-quic-sb          vm_quic      tls     VMess-QUIC
+  vmess-h2-tls-sb        vm_h2_tls    caddy   VMess-H2-TLS
+  trojan-tls-sb          tr_tls       tls     Trojan-TLS
+  trojan-ws-tls-sb       tr_ws_tls    caddy   Trojan-WS-TLS
+  trojan-hu-tls-sb       tr_hu_tls    caddy   Trojan-HTTPUpgrade-TLS
+  trojan-h2-tls-sb       tr_h2_tls    caddy   Trojan-H2-TLS
+  shadowsocks-sb         ss           none    Shadowsocks
+  hy2-sb                 hy2          tls     Hysteria 2
+  tuic5-sb               tu           tls     Tuic-v5
+  anytls-sb              an           tls     AnyTLS
+  socks-sb               socks        none    Socks
+"
+
+PROTO_TAGS=()
+PROTO_VARS=()
+PROTO_NAMES=()
+CADDY_PROTO_TAGS=()
+TLS_PROTO_TAGS=()
+while read -r p_tag p_var p_tls p_name; do
+  [[ -z "$p_tag" ]] && continue
+  PROTO_TAGS+=("$p_tag")
+  PROTO_VARS+=("$p_var")
+  PROTO_NAMES+=("$p_name")
+  [[ "$p_tls" == "caddy" ]] && CADDY_PROTO_TAGS+=("$p_tag")
+  [[ "$p_tls" != "none" ]] && TLS_PROTO_TAGS+=("$p_tag")
+done <<< "$PROTO_TABLE"
+unset p_tag p_var p_tls p_name
+
+# 协议能否经过 Caddy 443 反代
+is_caddy_proto() {
+  [[ " ${CADDY_PROTO_TAGS[*]} " == *" $1 "* ]]
+}
+
+# 协议是否使用 TLS 证书
+is_tls_proto() {
+  [[ " ${TLS_PROTO_TAGS[*]} " == *" $1 "* ]]
+}
+
+# 参数中的协议是否有任何一个已选用 (use_xxx=true)
+any_proto_selected() {
+  local i use
+  for i in "${!PROTO_TAGS[@]}"; do
+    use="use_${PROTO_VARS[$i]}"
+    [[ "${!use}" == "true" && " $* " == *" ${PROTO_TAGS[$i]} "* ]] && return 0
+  done
+  return 1
+}
 
 caddy_running() {
   systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"
@@ -509,7 +569,7 @@ valid_path() {
 # 反代协议共用 443 端口，按路径区分，不能重复 (Caddy 匹配路径时不分大小写)
 path_in_use() {
   local tag other
-  [[ " ${CADDY_PROTO_TAGS[*]} " == *" $1 "* ]] || return 1
+  is_caddy_proto "$1" || return 1
   for tag in "${CADDY_PROTO_TAGS[@]}"; do
     [[ "$tag" == "$1" ]] && continue
     other=$(jq -r '.inbounds[0].transport.path // empty' "$SBFOLDER/conf/${tag}.json" 2>/dev/null)
@@ -1765,9 +1825,8 @@ inssbjsonser() {
   fi
 
   # Post-process config_json to preserve custom certificate paths
-  local local_proto_tags=("vless-reality-sb" "vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vless-h2-reality-sb" "vmess-ws-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-tcp-sb" "vmess-http-sb" "vmess-quic-sb" "vmess-h2-tls-sb" "trojan-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb" "shadowsocks-sb" "hy2-sb" "tuic5-sb" "anytls-sb" "socks-sb")
   local tag
-  for tag in "${local_proto_tags[@]}"; do
+  for tag in "${PROTO_TAGS[@]}"; do
     local f_conf="$SBFOLDER/conf/${tag}.json"
     if [[ -f "$f_conf" ]]; then
       local cpath=$(jq -r '.inbounds[0].tls.certificate_path // empty' "$f_conf")
@@ -1996,7 +2055,7 @@ bound_cert_type() {
 # 协议实际使用的证书类型：反代协议看绑定记录，直连协议看配置里的证书文件
 proto_cert_type() {
   local tag="$1" cpath type
-  if [[ "$tag" =~ -(ws|hu|h2)-tls-sb$ && "$(get_proto_mode "$tag")" == "caddy" ]]; then
+  if is_caddy_proto "$tag" && [[ "$(get_proto_mode "$tag")" == "caddy" ]]; then
     bound_cert_type "$tag"
     return
   fi
@@ -6520,14 +6579,11 @@ ssl_uninstall_menu() {
     return
   fi
 
-  local proto_names=("VLESS-Reality" "VLESS-WS-TLS" "VLESS-HTTPUpgrade-TLS" "VLESS-H2-TLS" "VLESS-HTTP2-REALITY" "VMess-WS" "VMess-WS-TLS" "VMess-HTTPUpgrade-TLS" "VMess-TCP" "VMess-HTTP" "VMess-QUIC" "VMess-H2-TLS" "Trojan-TLS" "Trojan-WS-TLS" "Trojan-HTTPUpgrade-TLS" "Trojan-H2-TLS" "Shadowsocks" "Hysteria 2" "Tuic-v5" "AnyTLS" "Socks")
-  local proto_tags=("vless-reality-sb" "vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vless-h2-reality-sb" "vmess-ws-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-tcp-sb" "vmess-http-sb" "vmess-quic-sb" "vmess-h2-tls-sb" "trojan-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb" "shadowsocks-sb" "hy2-sb" "tuic5-sb" "anytls-sb" "socks-sb")
-
   local affected_protocols=()
   local using=$(protos_using_cert "$target_type")
   local i
-  for ((i=0; i<${#proto_names[@]}; i++)); do
-    grep -qxF -- "${proto_tags[$i]}" <<< "$using" && affected_protocols+=("${proto_names[$i]}")
+  for ((i=0; i<${#PROTO_NAMES[@]}; i++)); do
+    grep -qxF -- "${PROTO_TAGS[$i]}" <<< "$using" && affected_protocols+=("${PROTO_NAMES[$i]}")
   done
 
   if [[ ${#affected_protocols[@]} -gt 0 ]]; then
@@ -6733,20 +6789,16 @@ modify_protocol_config() {
   result_vl_vm_hy_tu
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
 
-  local proto_names=("VLESS-Reality" "VLESS-WS-TLS" "VLESS-HTTPUpgrade-TLS" "VLESS-H2-TLS" "VLESS-HTTP2-REALITY" "VMess-WS" "VMess-WS-TLS" "VMess-HTTPUpgrade-TLS" "VMess-TCP" "VMess-HTTP" "VMess-QUIC" "VMess-H2-TLS" "Trojan-TLS" "Trojan-WS-TLS" "Trojan-HTTPUpgrade-TLS" "Trojan-H2-TLS" "Shadowsocks" "Hysteria2" "TUIC" "AnyTLS" "Socks")
-  local proto_tags=("vless-reality-sb" "vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vless-h2-reality-sb" "vmess-ws-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-tcp-sb" "vmess-http-sb" "vmess-quic-sb" "vmess-h2-tls-sb" "trojan-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb" "shadowsocks-sb" "hy2-sb" "tuic5-sb" "anytls-sb" "socks-sb")
-  local proto_vars=("vl_re" "vl_ws_tls" "vl_hu_tls" "vl_h2_tls" "vl_h2_re" "vm_ws" "vm_ws_tls" "vm_hu_tls" "vm_tcp" "vm_http" "vm_quic" "vm_h2_tls" "tr_tls" "tr_ws_tls" "tr_hu_tls" "tr_h2_tls" "ss" "hy2" "tu" "an" "socks")
-
   local active_names=()
   local active_tags=()
   local active_vars=()
   
   local i
-  for ((i=0; i<${#proto_names[@]}; i++)); do
-    local tag="${proto_tags[$i]}"
-    local var="${proto_vars[$i]}"
+  for ((i=0; i<${#PROTO_NAMES[@]}; i++)); do
+    local tag="${PROTO_TAGS[$i]}"
+    local var="${PROTO_VARS[$i]}"
     if [[ -f "$SBFOLDER/conf/${tag}.json" ]]; then
-      active_names+=("${proto_names[$i]}")
+      active_names+=("${PROTO_NAMES[$i]}")
       active_tags+=("$tag")
       active_vars+=("$var")
     fi
@@ -6796,10 +6848,7 @@ modify_protocol_config() {
     has_uuid=true
   fi
 
-  if [[ "$sel_var" == "vl_ws_tls" || "$sel_var" == "vl_hu_tls" || "$sel_var" == "vm_ws" || \
-        "$sel_var" == "vm_ws_tls" || "$sel_var" == "vm_hu_tls" || "$sel_var" == "tr_ws_tls" || \
-        "$sel_var" == "tr_hu_tls" || "$sel_var" == "vl_h2_tls" || "$sel_var" == "vm_h2_tls" || \
-        "$sel_var" == "tr_h2_tls" || "$sel_var" == "vl_h2_re" ]]; then
+  if is_caddy_proto "$sel_tag" || [[ "$sel_var" == "vm_ws" || "$sel_var" == "vl_h2_re" ]]; then
     has_path=true
   fi
 
@@ -6815,10 +6864,8 @@ modify_protocol_config() {
   fi
 
   local need_ssl=false
-  if [[ "$sel_var" == "vl_ws_tls" || "$sel_var" == "vl_hu_tls" || "$sel_var" == "vl_h2_tls" || \
-        "$sel_var" == "vm_ws_tls" || "$sel_var" == "vm_hu_tls" || "$sel_var" == "vm_h2_tls" || \
-        "$sel_var" == "tr_tls" || "$sel_var" == "tr_ws_tls" || "$sel_var" == "tr_hu_tls" || \
-        "$sel_var" == "tr_h2_tls" || "$sel_var" == "hy2" || "$sel_var" == "tu" || "$sel_var" == "an" ]]; then
+  # VMess-QUIC 目前不提供单独更换证书的选项
+  if is_tls_proto "$sel_tag" && [[ "$sel_var" != "vm_quic" ]]; then
     need_ssl=true
   fi
 
@@ -6879,14 +6926,7 @@ modify_protocol_config() {
     opt_num=$((opt_num+1))
   fi
 
-  local can_caddy=false
-  if [[ "$sel_tag" == "vless-ws-tls-sb" || "$sel_tag" == "vless-hu-tls-sb" || "$sel_tag" == "vless-h2-tls-sb" || \
-        "$sel_tag" == "vmess-ws-tls-sb" || "$sel_tag" == "vmess-hu-tls-sb" || "$sel_tag" == "vmess-h2-tls-sb" || \
-        "$sel_tag" == "trojan-ws-tls-sb" || "$sel_tag" == "trojan-hu-tls-sb" || "$sel_tag" == "trojan-h2-tls-sb" ]]; then
-    can_caddy=true
-  fi
-
-  if $can_caddy; then
+  if is_caddy_proto "$sel_tag"; then
     local cur_mode=$(get_proto_mode "$sel_tag")
     local mode_desc="经过 Caddy 443 反代模式"
     [[ "$cur_mode" == "direct" ]] && mode_desc="Sing-Box 直连 TLS 模式"
@@ -6976,7 +7016,7 @@ modify_protocol_config() {
           return 0
         fi
         local check_tag
-        for check_tag in "${proto_tags[@]}"; do
+        for check_tag in "${PROTO_TAGS[@]}"; do
           if [[ "$check_tag" != "$sel_tag" ]]; then
             local p_val=$(jq -r '.inbounds[0].listen_port // empty' "$SBFOLDER/conf/${check_tag}.json" 2>/dev/null)
             if [[ "$p_val" == "$p" ]]; then
@@ -7202,9 +7242,7 @@ modify_protocol_config() {
       
       local chosen_cert_type="${cert_map[$((choice_cert-1))]}"
       
-      if [[ "$sel_var" == "vl_ws_tls" || "$sel_var" == "vl_hu_tls" || "$sel_var" == "vl_h2_tls" || \
-            "$sel_var" == "vm_ws_tls" || "$sel_var" == "vm_hu_tls" || "$sel_var" == "vm_h2_tls" || \
-            "$sel_var" == "tr_ws_tls" || "$sel_var" == "tr_hu_tls" || "$sel_var" == "tr_h2_tls" ]]; then
+      if is_caddy_proto "$sel_tag"; then
         touch /var/Sing-Box-DuolaD/proto_certs.log
         sed -i "/^${sel_tag}:/d" /var/Sing-Box-DuolaD/proto_certs.log
         echo "${sel_tag}:${chosen_cert_type}" >> /var/Sing-Box-DuolaD/proto_certs.log
@@ -7255,15 +7293,12 @@ add_protocol() {
   result_vl_vm_hy_tu
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
   
-  local proto_names=("VLESS-Reality" "VLESS-WS-TLS" "VLESS-HTTPUpgrade-TLS" "VLESS-H2-TLS" "VLESS-HTTP2-REALITY" "VMess-WS" "VMess-WS-TLS" "VMess-HTTPUpgrade-TLS" "VMess-TCP" "VMess-HTTP" "VMess-QUIC" "VMess-H2-TLS" "Trojan-TLS" "Trojan-WS-TLS" "Trojan-HTTPUpgrade-TLS" "Trojan-H2-TLS" "Shadowsocks" "Hysteria 2" "Tuic-v5" "AnyTLS" "Socks")
-  local proto_tags=("vless-reality-sb" "vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vless-h2-reality-sb" "vmess-ws-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-tcp-sb" "vmess-http-sb" "vmess-quic-sb" "vmess-h2-tls-sb" "trojan-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb" "shadowsocks-sb" "hy2-sb" "tuic5-sb" "anytls-sb" "socks-sb")
-  local proto_vars=("vl_re" "vl_ws_tls" "vl_hu_tls" "vl_h2_tls" "vl_h2_re" "vm_ws" "vm_ws_tls" "vm_hu_tls" "vm_tcp" "vm_http" "vm_quic" "vm_h2_tls" "tr_tls" "tr_ws_tls" "tr_hu_tls" "tr_h2_tls" "ss" "hy2" "tu" "an" "socks")
 
   local active_vars=()
   local i
-  for ((i=0; i<${#proto_names[@]}; i++)); do
-    local tag="${proto_tags[$i]}"
-    local var="${proto_vars[$i]}"
+  for ((i=0; i<${#PROTO_NAMES[@]}; i++)); do
+    local tag="${PROTO_TAGS[$i]}"
+    local var="${PROTO_VARS[$i]}"
     if [[ -f "$SBFOLDER/conf/${tag}.json" ]]; then
       eval "use_${var}=true"
       active_vars+=("$var")
@@ -7360,9 +7395,9 @@ add_protocol() {
     esac
 
     if [[ -n "$sel_idx" ]]; then
-      local tag="${proto_tags[$sel_idx]}"
-      local name="${proto_names[$sel_idx]}"
-      local var="${proto_vars[$sel_idx]}"
+      local tag="${PROTO_TAGS[$sel_idx]}"
+      local name="${PROTO_NAMES[$sel_idx]}"
+      local var="${PROTO_VARS[$sel_idx]}"
 
       if [[ -f "$SBFOLDER/conf/${tag}.json" ]]; then
         yellow "协议 ${name} 已经安装过，跳过。"
@@ -7394,7 +7429,7 @@ add_protocol() {
     # Get port for new protocol
     local allocated_ports=()
     local tag_p
-    for tag_p in "${proto_tags[@]}"; do
+    for tag_p in "${PROTO_TAGS[@]}"; do
       local p_val=$(query_inbound_port "$tag_p")
       [[ -n "$p_val" ]] && allocated_ports+=("$p_val")
     done
@@ -7467,9 +7502,7 @@ add_protocol() {
         port=$(get_random_free_port)
       fi
     else
-      if [[ "$sel_var" == "vl_ws_tls" || "$sel_var" == "vl_hu_tls" || "$sel_var" == "vl_h2_tls" || \
-            "$sel_var" == "vm_ws_tls" || "$sel_var" == "vm_hu_tls" || "$sel_var" == "vm_h2_tls" || \
-            "$sel_var" == "tr_ws_tls" || "$sel_var" == "tr_hu_tls" || "$sel_var" == "tr_h2_tls" ]]; then
+      if is_caddy_proto "$sel_tag"; then
         port=$(get_cdn_port "true")
       elif [[ "$sel_var" == "vm_ws" ]]; then
         port=$(get_cdn_port "false")
@@ -7555,14 +7588,8 @@ add_protocol() {
       set_reality_kex "$sel_var" "$reality_kex"
     fi
 
-    if [[ "$sel_var" == "vl_ws_tls" || "$sel_var" == "vl_hu_tls" || "$sel_var" == "vl_h2_tls" || \
-          "$sel_var" == "vm_ws_tls" || "$sel_var" == "vm_hu_tls" || "$sel_var" == "vm_h2_tls" || \
-          "$sel_var" == "tr_ws_tls" || "$sel_var" == "tr_hu_tls" || "$sel_var" == "tr_h2_tls" ]]; then
-      need_tls_any=true
-      need_caddy_any=true
-    elif [[ "$sel_var" == "tr_tls" || "$sel_var" == "hy2" || "$sel_var" == "tu" || "$sel_var" == "an" || "$sel_var" == "vm_quic" ]]; then
-      need_tls_any=true
-    fi
+    is_tls_proto "$sel_tag" && need_tls_any=true
+    is_caddy_proto "$sel_tag" && need_caddy_any=true
   done
 
   local has_tls=false
@@ -7587,7 +7614,7 @@ add_protocol() {
     repair_proto_modes
     local tag_a
     for tag_a in "${to_add_tags[@]}"; do
-      [[ " ${CADDY_PROTO_TAGS[*]} " == *" $tag_a "* ]] && set_proto_mode "$tag_a" "$new_mode"
+      is_caddy_proto "$tag_a" && set_proto_mode "$tag_a" "$new_mode"
     done
   fi
 
@@ -7612,7 +7639,7 @@ add_protocol() {
   if $need_caddy_any && [[ ! -f /usr/local/bin/caddy ]]; then
     yellow "没有安装 Caddy，新增的协议将直连 Sing-Box，之后可以在【修改现有协议配置】中切换到反代"
     for tag_a in "${to_add_tags[@]}"; do
-      [[ " ${CADDY_PROTO_TAGS[*]} " == *" $tag_a "* ]] && set_proto_mode "$tag_a" "direct"
+      is_caddy_proto "$tag_a" && set_proto_mode "$tag_a" "direct"
     done
   fi
 
@@ -7634,20 +7661,16 @@ delete_protocol() {
   result_vl_vm_hy_tu
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
 
-  local proto_names=("VLESS-Reality" "VLESS-WS-TLS" "VLESS-HTTPUpgrade-TLS" "VLESS-H2-TLS" "VLESS-HTTP2-REALITY" "VMess-WS" "VMess-WS-TLS" "VMess-HTTPUpgrade-TLS" "VMess-TCP" "VMess-HTTP" "VMess-QUIC" "VMess-H2-TLS" "Trojan-TLS" "Trojan-WS-TLS" "Trojan-HTTPUpgrade-TLS" "Trojan-H2-TLS" "Shadowsocks" "Hysteria 2" "Tuic-v5" "AnyTLS" "Socks")
-  local proto_tags=("vless-reality-sb" "vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vless-h2-reality-sb" "vmess-ws-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-tcp-sb" "vmess-http-sb" "vmess-quic-sb" "vmess-h2-tls-sb" "trojan-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb" "shadowsocks-sb" "hy2-sb" "tuic5-sb" "anytls-sb" "socks-sb")
-  local proto_vars=("vl_re" "vl_ws_tls" "vl_hu_tls" "vl_h2_tls" "vl_h2_re" "vm_ws" "vm_ws_tls" "vm_hu_tls" "vm_tcp" "vm_http" "vm_quic" "vm_h2_tls" "tr_tls" "tr_ws_tls" "tr_hu_tls" "tr_h2_tls" "ss" "hy2" "tu" "an" "socks")
-
   local active_names=()
   local active_tags=()
   local active_vars=()
   
   local i
-  for ((i=0; i<${#proto_names[@]}; i++)); do
-    local tag="${proto_tags[$i]}"
-    local var="${proto_vars[$i]}"
+  for ((i=0; i<${#PROTO_NAMES[@]}; i++)); do
+    local tag="${PROTO_TAGS[$i]}"
+    local var="${PROTO_VARS[$i]}"
     if [[ -f "$SBFOLDER/conf/${tag}.json" ]]; then
-      active_names+=("${proto_names[$i]}")
+      active_names+=("${PROTO_NAMES[$i]}")
       active_tags+=("$tag")
       active_vars+=("$var")
     fi
@@ -7709,13 +7732,11 @@ delete_protocol() {
     rm -f "$SBFOLDER/conf/${tag}.json"
   done
 
-  local remaining_vars=()
-  for ((i=0; i<${#proto_names[@]}; i++)); do
-    local tag_check="${proto_tags[$i]}"
-    local var_check="${proto_vars[$i]}"
+  for ((i=0; i<${#PROTO_NAMES[@]}; i++)); do
+    local tag_check="${PROTO_TAGS[$i]}"
+    local var_check="${PROTO_VARS[$i]}"
     if [[ -f "$SBFOLDER/conf/${tag_check}.json" ]]; then
       eval "use_${var_check}=true"
-      remaining_vars+=("$var_check")
     else
       eval "use_${var_check}=false"
     fi
@@ -7731,14 +7752,7 @@ delete_protocol() {
   has_caddy_proto && has_caddy_remaining=true
 
   local has_tls_remaining=false
-  for var_item in "${remaining_vars[@]}"; do
-    if [[ "$var_item" == "vl_ws_tls" || "$var_item" == "vl_hu_tls" || "$var_item" == "vl_h2_tls" || \
-          "$var_item" == "vm_ws_tls" || "$var_item" == "vm_hu_tls" || "$var_item" == "vm_h2_tls" || \
-          "$var_item" == "tr_ws_tls" || "$var_item" == "tr_hu_tls" || "$var_item" == "tr_h2_tls" || \
-          "$var_item" == "tr_tls" || "$var_item" == "hy2" || "$var_item" == "tu" || "$var_item" == "an" || "$var_item" == "vm_quic" ]]; then
-      has_tls_remaining=true
-    fi
-  done
+  any_proto_selected "${TLS_PROTO_TAGS[@]}" && has_tls_remaining=true
 
   if $caddy_active && ! $has_caddy_remaining; then
     echo
@@ -11965,10 +11979,10 @@ showprotocol() {
       local name="$1"
       local port="$2"
       local extra="$3"
-      local is_caddy_proto="${4:-false}"
+      local can_caddy="${4:-false}"
       local tag="$5"
       local disp_port="$port"
-      if $caddy_active && [[ "$is_caddy_proto" == "true" ]]; then
+      if $caddy_active && [[ "$can_caddy" == "true" ]]; then
         local p_mode=$(get_proto_mode "$tag")
         if [[ "$p_mode" == "caddy" ]]; then
           disp_port="443 - ${port}"
@@ -12294,13 +12308,7 @@ installsingbox() {
   fi
 
   # Fallback if nothing was selected
-  if [[ "$use_vl_re" = "false" && "$use_vl_ws_tls" = "false" && "$use_vl_hu_tls" = "false" && \
-        "$use_vm_ws" = "false" && "$use_vm_ws_tls" = "false" && "$use_vm_hu_tls" = "false" && \
-        "$use_tr_tls" = "false" && "$use_tr_ws_tls" = "false" && "$use_tr_hu_tls" = "false" && \
-        "$use_ss" = "false" && "$use_hy2" = "false" && "$use_tu" = "false" && "$use_an" = "false" && \
-        "$use_vm_tcp" = "false" && "$use_vm_http" = "false" && "$use_vm_quic" = "false" && \
-        "$use_vm_h2_tls" = "false" && "$use_vl_h2_tls" = "false" && "$use_tr_h2_tls" = "false" && \
-        "$use_vl_h2_re" = "false" && "$use_socks" = "false" ]]; then
+  if ! any_proto_selected "${PROTO_TAGS[@]}"; then
     yellow "未选择任何协议，默认启用 VLESS-Reality 和 Hysteria2"
     use_vl_re=true
     use_hy2=true
@@ -12336,10 +12344,7 @@ installsingbox() {
 
   # Check if Reality, WS, HTTPUpgrade, or H2 transport is chosen
   local need_caddy_check=false
-  if [[ "$use_vl_re" = "true" || "$use_vl_h2_re" = "true" || \
-        "$use_vl_ws_tls" = "true" || "$use_vl_hu_tls" = "true" || "$use_vl_h2_tls" = "true" || \
-        "$use_vm_ws" = "true" || "$use_vm_ws_tls" = "true" || "$use_vm_hu_tls" = "true" || "$use_vm_h2_tls" = "true" || \
-        "$use_tr_ws_tls" = "true" || "$use_tr_hu_tls" = "true" || "$use_tr_h2_tls" = "true" ]]; then
+  if any_proto_selected "${CADDY_PROTO_TAGS[@]}" vless-reality-sb vless-h2-reality-sb vmess-ws-sb; then
     need_caddy_check=true
   fi
 
@@ -12349,9 +12354,7 @@ installsingbox() {
   
   if $need_caddy_check; then
     local need_tls_caddy=false
-    if [[ "$use_vl_ws_tls" = "true" || "$use_vl_hu_tls" = "true" || "$use_vl_h2_tls" = "true" || \
-          "$use_vm_ws_tls" = "true" || "$use_vm_hu_tls" = "true" || "$use_vm_h2_tls" = "true" || \
-          "$use_tr_ws_tls" = "true" || "$use_tr_hu_tls" = "true" || "$use_tr_h2_tls" = "true" ]]; then
+    if any_proto_selected "${CADDY_PROTO_TAGS[@]}"; then
       need_tls_caddy=true
     fi
 
@@ -12449,12 +12452,7 @@ installsingbox() {
     init_reality_fps
   fi
   
-  if [[ "$use_vl_ws_tls" = "true" || "$use_vl_hu_tls" = "true" || \
-        "$use_vm_ws_tls" = "true" || "$use_vm_hu_tls" = "true" || \
-        "$use_tr_tls" = "true" || "$use_tr_ws_tls" = "true" || "$use_tr_hu_tls" = "true" || \
-        "$use_hy2" = "true" || "$use_tu" = "true" || "$use_an" = "true" || \
-        "$use_vm_quic" = "true" || "$use_vm_h2_tls" = "true" || \
-        "$use_vl_h2_tls" = "true" || "$use_tr_h2_tls" = "true" ]]; then
+  if any_proto_selected "${TLS_PROTO_TAGS[@]}"; then
     if [[ "$use_caddy" == "true" ]]; then
       setup_caddy_cert
     else
