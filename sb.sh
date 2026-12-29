@@ -413,6 +413,64 @@ caddy_running() {
   systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"
 }
 
+# 检查 Caddy 配置和证书能否加载，失败时显示原因
+check_caddyfile() {
+  local out
+  out=$(/usr/local/bin/caddy validate --config "$1" --adapter caddyfile 2>&1) && return 0
+  red "Caddy 配置检查未通过，没有应用新配置："
+  echo "$out" | grep -i 'error' | tail -n 1 | cut -c1-500
+  return 1
+}
+
+# 重启 Caddy 并确认真的可用：服务在运行，有反代协议时还要监听 443
+# 结果记录在 caddy_ok，供 done_msg 使用
+caddy_ok=true
+restart_caddy() {
+  local i reason
+  caddy_ok=false
+  check_caddyfile /etc/caddy/Caddyfile || return 1
+  if command -v apk >/dev/null 2>&1; then
+    rc-service caddy restart >/dev/null 2>&1
+  else
+    systemctl restart caddy >/dev/null 2>&1
+  fi
+  for i in {1..20}; do
+    caddy_running || { sleep 0.5; caddy_running || break; }
+    if ! grep -q "reverse_proxy" /etc/caddy/Caddyfile || ss -tlnp | grep -E ':443\b' | grep -q caddy; then
+      caddy_ok=true
+      return 0
+    fi
+    sleep 0.5
+  done
+  red "Caddy 启动失败，使用 443 反代的节点暂时无法连接！"
+  reason=$(journalctl -u caddy -n 30 --no-pager -o cat 2>/dev/null | grep '^Error' | tail -n 1 | cut -c1-500)
+  if [[ -n "$reason" ]]; then
+    echo "$reason"
+  elif ss -tlnp | grep -E ':443\b' | grep -qv caddy; then
+    echo "端口 443 已被其他程序占用"
+  fi
+  yellow "查看详细原因：/usr/local/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"
+  return 1
+}
+
+# 操作完成的提示；Caddy 没有正常运行时不显示成功
+done_msg() {
+  if $caddy_ok; then
+    blue "$1"
+  else
+    yellow "\n配置已保存，但 Caddy 没有运行或没有应用最新配置，使用 443 反代的节点可能无法连接。"
+  fi
+}
+
+# 是否有协议需要 Caddy
+has_caddy_proto() {
+  local tag
+  for tag in "${CADDY_PROTO_TAGS[@]}"; do
+    [[ -f "$SBFOLDER/conf/${tag}.json" && "$(get_proto_mode "$tag")" == "caddy" ]] && return 0
+  done
+  return 1
+}
+
 # 443 端口被 Caddy 以外的程序占用
 port_443_taken() {
   ! caddy_running && ss -tunlp | grep -q -E ":443\b"
@@ -501,11 +559,7 @@ repair_proto_paths() {
   $changed || return 0
   write_caddyfile
   # 只重启正在运行的 Caddy
-  if command -v apk >/dev/null 2>&1; then
-    rc-service caddy status 2>/dev/null | grep -q "started" && rc-service caddy restart >/dev/null 2>&1
-  else
-    systemctl is-active --quiet caddy 2>/dev/null && systemctl restart caddy >/dev/null 2>&1
-  fi
+  caddy_running && restart_caddy >/dev/null
   return 0
 }
 
@@ -1789,7 +1843,7 @@ cert_reload_cmd() {
   local cmd='sb_san() { openssl x509 -noout -text -in "$1" 2>/dev/null | grep -A1 "Subject Alternative Name" | tail -n 1 | tr -d " " | tr "," "\n" | sort; }; '
   cmd+='if [ ! -s @D/cert.pem ] || { ! cmp -s @D/cert.pem @D/self_cert.pem && [ "$(sb_san @D/cert.pem)" = "$(sb_san @D/@T_cert.pem)" ]; }; then '
   cmd+='cp -f @D/@T_cert.pem @D/cert.pem; cp -f @D/@T_private.key @D/private.key; fi; '
-  cmd+='{ systemctl is-active --quiet caddy 2>/dev/null && systemctl restart caddy 2>/dev/null; } || { rc-service caddy status 2>/dev/null | grep -q started && rc-service caddy restart 2>/dev/null; } || true; '
+  cmd+='if /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then { systemctl is-active --quiet caddy 2>/dev/null && systemctl restart caddy 2>/dev/null; } || { rc-service caddy status 2>/dev/null | grep -q started && rc-service caddy restart 2>/dev/null; } || true; fi; '
   cmd+='{ systemctl is-active --quiet sing-box 2>/dev/null && systemctl restart sing-box 2>/dev/null; } || { rc-service sing-box status 2>/dev/null | grep -q started && rc-service sing-box restart 2>/dev/null; } || true'
   cmd="${cmd//@D//var/Sing-Box-DuolaD}"
   printf '%s' "${cmd//@T/$1}"
@@ -1907,11 +1961,7 @@ migrate_cert_renewal() {
   $need_restart || return 0
 
   # 只重启正在运行的 Caddy，同时让之前续期的证书生效
-  if command -v apk >/dev/null 2>&1; then
-    rc-service caddy status 2>/dev/null | grep -q "started" && rc-service caddy restart >/dev/null 2>&1
-  else
-    systemctl is-active --quiet caddy 2>/dev/null && systemctl restart caddy >/dev/null 2>&1
-  fi
+  caddy_running && restart_caddy >/dev/null
   return 0
 }
 
@@ -1968,6 +2018,7 @@ protos_using_cert() {
   done
 }
 
+# 生成 Caddyfile；新配置检查未通过时返回 1，原来的配置不变
 write_caddyfile() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
   
@@ -2006,15 +2057,19 @@ write_caddyfile() {
 
   # Now write the Caddyfile!
   mkdir -p /etc/caddy
+  local new_file=/etc/caddy/Caddyfile.new
   # 关闭自动跳转，把 80 端口留给 acme.sh 续期证书
-  cat > /etc/caddy/Caddyfile <<EOF
+  cat > "$new_file" <<EOF
 {
   admin off
   auto_https disable_redirects
 }
 EOF
 
-  [[ -n "$proxies" ]] || return 0
+  if [[ -z "$proxies" ]]; then
+    mv -f "$new_file" /etc/caddy/Caddyfile
+    return
+  fi
   restore_self_cert
 
   # 每个站点都包含全部路由，并加载所有已部署的证书，由 Caddy 按 SNI 选择
@@ -2028,7 +2083,7 @@ EOF
 
   # 1. 自签与 IP 证书共用一个站点；IP 证书在前，没有 SNI 时使用它
   if [[ -n "$tls_lines" ]]; then
-    cat >> /etc/caddy/Caddyfile <<EOF
+    cat >> "$new_file" <<EOF
 
 :443 {
 ${tls_lines}  reverse_proxy /.well-known/acme-challenge/* 127.0.0.1:$acme_port
@@ -2043,7 +2098,7 @@ EOF
       caddy_domain_listen="${ym_domain#*.}:443, $ym_domain:443"
     fi
 
-    cat >> /etc/caddy/Caddyfile <<EOF
+    cat >> "$new_file" <<EOF
 
 $caddy_domain_listen {
   tls /var/Sing-Box-DuolaD/domain_cert.pem /var/Sing-Box-DuolaD/domain_private.key
@@ -2051,6 +2106,14 @@ $caddy_domain_listen {
 $proxies}
 EOF
   fi
+
+  # 检查通过才替换，否则保留原来的配置
+  if [[ -f /usr/local/bin/caddy ]] && ! check_caddyfile "$new_file"; then
+    rm -f "$new_file"
+    caddy_ok=false
+    return 1
+  fi
+  mv -f "$new_file" /etc/caddy/Caddyfile
 }
 
 select_ip_cert_mode() {
@@ -2307,7 +2370,8 @@ caddyservice() {
     fi
   fi
 
-  write_caddyfile
+  local config_ok=true
+  write_caddyfile || config_ok=false
 
   if command -v apk >/dev/null 2>&1; then
     cat > /etc/init.d/caddy <<EOF
@@ -2328,7 +2392,6 @@ depend() {
 EOF
     chmod +x /etc/init.d/caddy
     rc-update add caddy default
-    rc-service caddy restart
   else
     cat > /etc/systemd/system/caddy.service <<EOF
 [Unit]
@@ -2353,10 +2416,10 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable caddy
-    systemctl restart caddy
   fi
-  
-  blue "Caddy 服务已启动/重启！"
+
+  $config_ok && restart_caddy || return 1
+  blue "Caddy 服务已启动！"
 }
 
 # --- Service Management (Systemd & OpenRC) ---
@@ -2783,10 +2846,9 @@ resvless() {
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null)
   local vl_tls_params
   
+  # 端口只看协议的传输模式，不看 Caddy 此刻是否在运行，否则停止期间导出的链接会用错端口
   local caddy_active=false
-  if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-    caddy_active=true
-  fi
+  [[ -f /usr/local/bin/caddy ]] && caddy_active=true
 
   local p_vl_ws="$port_vl_ws_tls"
   local p_vl_hu="$port_vl_hu_tls"
@@ -2886,9 +2948,7 @@ resvmess() {
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null)
   
   local caddy_active=false
-  if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-    caddy_active=true
-  fi
+  [[ -f /usr/local/bin/caddy ]] && caddy_active=true
 
   local p_vm_ws_tls="$port_vm_ws_tls"
   local p_vm_hu_tls="$port_vm_hu_tls"
@@ -3144,9 +3204,7 @@ restrojan() {
   local tr_tls_params
   
   local caddy_active=false
-  if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-    caddy_active=true
-  fi
+  [[ -f /usr/local/bin/caddy ]] && caddy_active=true
 
   local p_tr_ws_tls="$port_tr_ws_tls"
   local p_tr_hu_tls="$port_tr_hu_tls"
@@ -3365,9 +3423,7 @@ resvmess_h2_tls() {
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null)
   
   local caddy_active=false
-  if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-    caddy_active=true
-  fi
+  [[ -f /usr/local/bin/caddy ]] && caddy_active=true
 
   local p_vm_h2="$port_vm_h2_tls"
   local s_ip_h2="$server_ip"
@@ -3417,9 +3473,7 @@ resvless_h2_tls() {
   local vl_tls_params=$(link_tls_params)
 
   local caddy_active=false
-  if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-    caddy_active=true
-  fi
+  [[ -f /usr/local/bin/caddy ]] && caddy_active=true
 
   local p_vl_h2="$port_vl_h2_tls"
   local s_ip_h2="$server_ip"
@@ -3468,9 +3522,7 @@ restrojan_h2_tls() {
   server_ip=$(cat "$SBFOLDER/server_ip.log" 2>/dev/null | tr -d '[]')
 
   local caddy_active=false
-  if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-    caddy_active=true
-  fi
+  [[ -f /usr/local/bin/caddy ]] && caddy_active=true
 
   local p_tr_h2="$port_tr_h2_tls"
   local s_ip_h2="$server_ip"
@@ -3579,9 +3631,7 @@ sb_client() {
   local cert_content="" cl_tls_common="" cl_tls_caddy=""
 
   local caddy_active=false
-  if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-    caddy_active=true
-  fi
+  [[ -f /usr/local/bin/caddy ]] && caddy_active=true
 
   # Helper variables for Caddy port/server overrides
   local cl_p_vl_ws="$port_vl_ws_tls"
@@ -6217,10 +6267,9 @@ config_apply_cert() {
   cp -f /var/Sing-Box-DuolaD/cert.pem "$SBFOLDER/cert.pem" 2>/dev/null
   cp -f /var/Sing-Box-DuolaD/private.key "$SBFOLDER/private.key" 2>/dev/null
   
-  write_caddyfile
   restartsb
   sbshare > /dev/null 2>&1
-  blue "已成功切换并应用生效证书为：$target_type"
+  done_msg "已成功切换并应用生效证书为：$target_type"
   sleep 2
 }
 
@@ -6447,14 +6496,8 @@ ssl_uninstall_menu() {
     done
   fi
   # Caddy 不再加载已删除的证书，否则下次重启会失败
-  if systemctl is-active --quiet caddy 2>/dev/null; then
-    write_caddyfile
-    systemctl restart caddy
-  elif rc-service caddy status 2>/dev/null | grep -q "started"; then
-    write_caddyfile
-    rc-service caddy restart
-  elif grep -q "reverse_proxy" /etc/caddy/Caddyfile 2>/dev/null; then
-    write_caddyfile
+  if [[ -f /usr/local/bin/caddy ]]; then
+    write_caddyfile && caddy_running && restart_caddy
   fi
 
   blue "\n证书 $target_name 已成功卸载清理！"
@@ -6823,14 +6866,18 @@ modify_protocol_config() {
         return
       fi
       set_proto_mode "$sel_tag" "$new_mode"
+      if [[ "$new_mode" == "caddy" ]] && ! caddy_running; then
+        use_caddy="true"
+        if ! caddyservice; then
+          set_proto_mode "$sel_tag" "$cur_mode"
+          write_caddyfile
+          red "没有切换传输模式，该协议仍为直连" && sleep 2
+          return
+        fi
+      fi
       if [[ "$new_mode" == "caddy" ]] && fix_caddy_paths "$sel_tag"; then
         yellow "Path 与其他反代协议重复或无法使用，已更换为新的随机路径"
       fi
-      if [[ "$new_mode" == "caddy" ]] && ! caddy_running; then
-        use_caddy="true"
-        caddyservice
-      fi
-      
       if [[ "$new_mode" == "direct" ]]; then
         local p_cert=$(bound_cert_type "$sel_tag")
         
@@ -7134,10 +7181,9 @@ modify_protocol_config() {
       echo "$base_config" > "$SBFOLDER/config.json"
     fi
 
-    write_caddyfile
     restartsb
     sbshare > /dev/null 2>&1
-    blue "\n协议配置更新完成并已成功应用！"
+    done_msg "\n协议配置更新完成并已成功应用！"
   fi
   sleep 2
 }
@@ -7509,7 +7555,7 @@ add_protocol() {
   
   sbshare > /dev/null 2>&1
   
-  blue "\n所选协议已成功新增并启动！"
+  done_msg "\n所选协议已成功新增并启动！"
   sleep 2
 }
 
@@ -7611,9 +7657,7 @@ delete_protocol() {
 
   local has_caddy_remaining=false
   # 直连协议不需要 Caddy
-  for tag in "${CADDY_PROTO_TAGS[@]}"; do
-    [[ -f "$SBFOLDER/conf/${tag}.json" && "$(get_proto_mode "$tag")" == "caddy" ]] && has_caddy_remaining=true
-  done
+  has_caddy_proto && has_caddy_remaining=true
 
   local has_tls_remaining=false
   for var_item in "${remaining_vars[@]}"; do
@@ -8936,17 +8980,18 @@ restartsb() {
   sync_configs_from_sb_json
   if command -v apk >/dev/null 2>&1; then
     rc-service sing-box restart
-    if rc-service caddy status 2>/dev/null | grep -q "started"; then
-      write_caddyfile
-      rc-service caddy restart
-    fi
   else
     systemctl enable sing-box >/dev/null 2>&1
     systemctl start sing-box >/dev/null 2>&1
     systemctl restart sing-box >/dev/null 2>&1
-    if systemctl is-active --quiet caddy 2>/dev/null; then
-      write_caddyfile
-      systemctl restart caddy
+  fi
+  caddy_ok=true
+  # 配置检查未通过时不重启，让正在运行的 Caddy 继续工作
+  if [[ -f /usr/local/bin/caddy ]] && write_caddyfile; then
+    if caddy_running; then
+      restart_caddy
+    elif has_caddy_proto; then
+      caddy_ok=false
     fi
   fi
   # VMess-WS 的端口变更或协议被删除时，临时隧道需要同步更新
@@ -8970,8 +9015,14 @@ stclre() {
   readp "请选择【0-2】:" menu
   case "$menu" in
     1 )
+      # “关闭 Sing-box”会同时停止 Caddy，重启时一起恢复
+      local caddy_stopped=false
+      [[ -f /usr/local/bin/caddy ]] && ! caddy_running && has_caddy_proto && caddy_stopped=true
       restartsb
-      green "Sing-box 服务已重启\n" && sleep 2 && sb
+      $caddy_stopped && restart_caddy
+      green "Sing-box 服务已重启\n"
+      $caddy_ok || yellow "Caddy 没有正常运行，请先处理上面的错误\n"
+      sleep 2 && sb
       ;;
     2 )
       if command -v apk >/dev/null 2>&1; then
@@ -11827,9 +11878,7 @@ showprotocol() {
     fi
 
     local caddy_active=false
-    if systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-      caddy_active=true
-    fi
+    [[ -f /usr/local/bin/caddy ]] && caddy_active=true
 
     print_protocol_line() {
       local name="$1"
@@ -12367,6 +12416,9 @@ installsingbox() {
   sbshare "install"
   
   blue "Sing-box脚本安装成功，脚本快捷方式：sb"
+  if [[ "$use_caddy" == "true" ]] && ! $caddy_ok; then
+    red "但 Caddy 没有正常运行，使用 443 反代的节点暂时无法连接，请查看上面的错误"
+  fi
   cronsb
 }
 
@@ -12532,6 +12584,9 @@ sb() {
     echo -e "Sing-box状态：$yellow未启动，选择10查看日志并反馈，建议切换正式版内核或卸载重装脚本$plain"
   else
     echo -e "Sing-box状态：$red未安装$plain"
+  fi
+  if [[ -f "$SBFOLDER/sb.json" ]] && ! caddy_running && has_caddy_proto; then
+    echo -e "Caddy状态：$yellow未运行，使用 443 反代的节点无法连接，可选择6重启$plain"
   fi
   
   if [[ "$SHOW_OUTBOUND_INFO" == "1" || "$SHOW_PROTO_INFO" == "1" || "$SHOW_ROUTE_INFO" == "1" ]]; then
