@@ -509,9 +509,24 @@ repair_proto_paths() {
   return 0
 }
 
-# 补上缺少的传输模式记录，并修正与模式不符的 TLS 开关 (旧版新增或删除协议时会一起改掉)
+# 按传输模式设置监听地址和 TLS：反代时只有本机的 Caddy 能连接，直连时对外监听并启用 TLS
+# H2 反代时后端也要启用 TLS；有改动时返回 0
+apply_proto_mode() {
+  local file="$SBFOLDER/conf/${1}.json" listen="::" tls=true
+  if [[ "$(get_proto_mode "$1")" == "caddy" ]]; then
+    listen="127.0.0.1"
+    [[ "$1" != *-h2-tls-sb ]] && tls=false
+  fi
+  [[ "$(jq -r '.inbounds[0] | "\(.listen) \(.tls.enabled)"' "$file" 2>/dev/null)" == "$listen $tls" ]] && return 1
+  jq --arg listen "$listen" --argjson tls "$tls" '.inbounds[0] |= (.listen = $listen | .tls.enabled = $tls)' "$file" > "$file.tmp" && cat "$file.tmp" > "$file"
+  local rc=$?
+  rm -f "$file.tmp"
+  return $rc
+}
+
+# 补上缺少的传输模式记录，并修正与模式不符的监听地址和 TLS 开关 (旧版反代时也对外监听，新增或删除协议时会改掉 TLS)
 repair_proto_modes() {
-  local tag file mode tls changed=false
+  local tag file mode changed=false
   [[ -f "$SBFOLDER/sb.json" ]] || return 0
   for tag in "${CADDY_PROTO_TAGS[@]}"; do
     file="$SBFOLDER/conf/${tag}.json"
@@ -529,11 +544,7 @@ repair_proto_modes() {
       mode="direct"
       set_proto_mode "$tag" "$mode"
     fi
-    tls=true
-    [[ "$mode" == "caddy" && "$tag" != *-h2-tls-sb ]] && tls=false
-    [[ "$(jq -r '.inbounds[0].tls.enabled' "$file" 2>/dev/null)" == "$tls" ]] && continue
-    jq --argjson tls "$tls" '.inbounds[0].tls.enabled = $tls' "$file" > "$file.tmp" && cat "$file.tmp" > "$file" && changed=true
-    rm -f "$file.tmp"
+    apply_proto_mode "$tag" && changed=true
   done
   $changed || return 0
   strip_json_comments "$SBFOLDER/sb.json" >/dev/null
@@ -1710,6 +1721,12 @@ inssbjsonser() {
           (if .transport.path and $old.transport.path then .transport.path = $old.transport.path else . end)
           | (if .type == "tuic" and .users[0].uuid == $old.users[0].uuid then .users = $old.users else . end))')
     fi
+  done
+
+  # 反代的协议只监听本机，避免绕过 Caddy 从公网直接连接后端端口
+  for tag in "${CADDY_PROTO_TAGS[@]}"; do
+    [[ "$(get_proto_mode "$tag")" == "caddy" ]] || continue
+    config_json=$(jq --arg tag "$tag" '(.inbounds[] | select(.tag == $tag) | .listen) = "127.0.0.1"' <<< "$config_json")
   done
 
   # 已有配置时 (新增/删除协议) 只替换 inbounds，保留原有的出站、DNS、分流规则、IP 优先级与 WARP 设置
@@ -6832,13 +6849,8 @@ modify_protocol_config() {
         jq --arg cert "$cpath" --arg key "$kpath" --arg sni "$sname" \
            '.inbounds[0].tls.enabled = true | .inbounds[0].tls.server_name = $sni | .inbounds[0].tls.certificate_path = $cert | .inbounds[0].tls.key_path = $key' \
            "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
-      else
-        if [[ "$sel_tag" =~ "-h2-tls" ]]; then
-          jq '.inbounds[0].tls.enabled = true' "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
-        else
-          jq '.inbounds[0].tls.enabled = false' "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
-        fi
       fi
+      apply_proto_mode "$sel_tag"
       
       config_changed=true
       blue "\n传输模式已成功切换为：${new_mode_desc}"
