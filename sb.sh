@@ -406,6 +406,77 @@ set_proto_mode() {
   echo "${tag}:${mode}" >> /var/Sing-Box-DuolaD/proto_mode.log
 }
 
+# 可以经过 Caddy 443 反代的协议
+CADDY_PROTO_TAGS=("vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-h2-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb")
+
+caddy_running() {
+  systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"
+}
+
+# 443 端口被 Caddy 以外的程序占用
+port_443_taken() {
+  ! caddy_running && ss -tunlp | grep -q -E ":443\b"
+}
+
+# 删除协议的传输模式和证书绑定记录，避免重新新增时沿用
+forget_proto() {
+  sed -i "/^${1}:/d" /var/Sing-Box-DuolaD/proto_mode.log /var/Sing-Box-DuolaD/proto_certs.log 2>/dev/null
+}
+
+# 没有传输模式记录时，按现有配置判断：Caddy 有转发到该端口，或入站没有启用 TLS，就是反代模式
+detect_proto_mode() {
+  local file="$SBFOLDER/conf/${1}.json"
+  local port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
+  if [[ -n "$port" ]] && grep -qE "reverse_proxy /[^ ]+ (https://)?127\.0\.0\.1:${port}( |$)" /etc/caddy/Caddyfile 2>/dev/null; then
+    echo "caddy"
+  elif [[ "$(jq -r '.inbounds[0].tls.enabled' "$file" 2>/dev/null)" == "false" ]]; then
+    echo "caddy"
+  else
+    echo "direct"
+  fi
+}
+
+# 补上缺少的传输模式记录，并修正与模式不符的 TLS 开关 (旧版新增或删除协议时会一起改掉)
+repair_proto_modes() {
+  local tag file mode tls changed=false
+  [[ -f "$SBFOLDER/sb.json" ]] || return 0
+  for tag in "${CADDY_PROTO_TAGS[@]}"; do
+    file="$SBFOLDER/conf/${tag}.json"
+    if [[ ! -f "$file" ]]; then
+      forget_proto "$tag"
+      continue
+    fi
+    mode=$(grep "^${tag}:" /var/Sing-Box-DuolaD/proto_mode.log 2>/dev/null | cut -d: -f2 | tr -d ' \r\n')
+    if [[ -z "$mode" ]]; then
+      mode=$(detect_proto_mode "$tag")
+      set_proto_mode "$tag" "$mode"
+    fi
+    # 没有安装 Caddy 时只能直连
+    if [[ "$mode" == "caddy" && ! -f /usr/local/bin/caddy ]]; then
+      mode="direct"
+      set_proto_mode "$tag" "$mode"
+    fi
+    tls=true
+    [[ "$mode" == "caddy" && "$tag" != *-h2-tls-sb ]] && tls=false
+    [[ "$(jq -r '.inbounds[0].tls.enabled' "$file" 2>/dev/null)" == "$tls" ]] && continue
+    jq --argjson tls "$tls" '.inbounds[0].tls.enabled = $tls' "$file" > "$file.tmp" && cat "$file.tmp" > "$file" && changed=true
+    rm -f "$file.tmp"
+  done
+  $changed || return 0
+  strip_json_comments "$SBFOLDER/sb.json" >/dev/null
+  restart_running_singbox
+}
+
+# 只重启正在运行的 sing-box
+restart_running_singbox() {
+  if command -v apk >/dev/null 2>&1; then
+    rc-service sing-box status 2>/dev/null | grep -q "started" && rc-service sing-box restart >/dev/null 2>&1
+  else
+    systemctl is-active --quiet sing-box 2>/dev/null && systemctl restart sing-box >/dev/null 2>&1
+  fi
+  return 0
+}
+
 # --- Reality 密钥交换方式与客户端指纹 ---
 # 按协议保存 (vl_re / vl_h2_re)；没有记录的旧安装视为 x25519，保持原有的节点配置
 get_reality_kex() {
@@ -819,17 +890,25 @@ insport() {
 
 # --- JSON Config Generator (Server Side) ---
 inssbjsonser() {
-  local use_caddy_active=false
-  if [[ "$use_caddy" == "true" ]]; then
-    use_caddy_active=true
-  elif systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"; then
-    use_caddy_active=true
-  fi
-
-  local sb_tls_enabled="true"
-  if $use_caddy_active; then
-    sb_tls_enabled="false"
-  fi
+  # 每个协议按自己的传输模式决定是否启用 TLS：直连需要，反代时由 Caddy 处理
+  local tag var mode
+  for tag in "${CADDY_PROTO_TAGS[@]}"; do
+    var="use_$(sed 's/^vless/vl/; s/^vmess/vm/; s/^trojan/tr/; s/-sb$//; s/-/_/g' <<< "$tag")"
+    if [[ "${!var}" != "true" ]]; then
+      forget_proto "$tag"
+      continue
+    fi
+    # 全新安装时不沿用残留的记录
+    [[ -f "$SBFOLDER/sb.json" ]] && grep -q "^${tag}:" /var/Sing-Box-DuolaD/proto_mode.log 2>/dev/null && continue
+    mode="direct"
+    if [[ -f "$SBFOLDER/conf/${tag}.json" ]]; then
+      mode=$(detect_proto_mode "$tag")
+    elif [[ "$use_caddy" == "true" ]]; then
+      mode="caddy"
+    fi
+    set_proto_mode "$tag" "$mode"
+  done
+  proto_tls() { [[ "$(get_proto_mode "$1")" == "direct" ]] && echo "true" || echo "false"; }
 
   # Attempt to read existing WireGuard values from sb.json
   if [[ -f "$SBFOLDER/sb.json" ]]; then
@@ -950,7 +1029,7 @@ inssbjsonser() {
       "early_data_header_name": "Sec-WebSocket-Protocol"
     },
     "tls": {
-      "enabled": '"$sb_tls_enabled"',
+      "enabled": '"$(proto_tls vless-ws-tls-sb)"',
       "server_name": "'"${ym_domain}"'",
       "certificate_path": "'"${certificatec}"'",
       "key_path": "'"${certificatep}"'"
@@ -973,7 +1052,7 @@ inssbjsonser() {
       "path": "/'"${uuid_vl_hu}"'"
     },
     "tls": {
-      "enabled": '"$sb_tls_enabled"',
+      "enabled": '"$(proto_tls vless-hu-tls-sb)"',
       "server_name": "'"${ym_domain}"'",
       "certificate_path": "'"${certificatec}"'",
       "key_path": "'"${certificatep}"'"
@@ -1022,7 +1101,7 @@ inssbjsonser() {
       "early_data_header_name": "Sec-WebSocket-Protocol"
     },
     "tls": {
-      "enabled": '"$sb_tls_enabled"',
+      "enabled": '"$(proto_tls vmess-ws-tls-sb)"',
       "server_name": "'"${ym_domain}"'",
       "certificate_path": "'"${certificatec}"'",
       "key_path": "'"${certificatep}"'"
@@ -1046,7 +1125,7 @@ inssbjsonser() {
       "path": "/'"${uuid_vm_hu_tls}"'"
     },
     "tls": {
-      "enabled": '"$sb_tls_enabled"',
+      "enabled": '"$(proto_tls vmess-hu-tls-sb)"',
       "server_name": "'"${ym_domain}"'",
       "certificate_path": "'"${certificatec}"'",
       "key_path": "'"${certificatep}"'"
@@ -1090,7 +1169,7 @@ inssbjsonser() {
       "early_data_header_name": "Sec-WebSocket-Protocol"
     },
     "tls": {
-      "enabled": '"$sb_tls_enabled"',
+      "enabled": '"$(proto_tls trojan-ws-tls-sb)"',
       "server_name": "'"${ym_domain}"'",
       "certificate_path": "'"${certificatec}"'",
       "key_path": "'"${certificatep}"'"
@@ -1113,7 +1192,7 @@ inssbjsonser() {
       "path": "/'"${uuid_tr_hu_tls}"'"
     },
     "tls": {
-      "enabled": '"$sb_tls_enabled"',
+      "enabled": '"$(proto_tls trojan-hu-tls-sb)"',
       "server_name": "'"${ym_domain}"'",
       "certificate_path": "'"${certificatec}"'",
       "key_path": "'"${certificatep}"'"
@@ -1800,13 +1879,10 @@ write_caddyfile() {
   local ym_domain=$(cat /var/Sing-Box-DuolaD/domain.log 2>/dev/null)
   local acme_port=$(cat /var/Sing-Box-DuolaD/acme_port.log 2>/dev/null || echo "9999")
 
-  # Define Caddy-proxied protocol tags, ports, and paths
-  local caddy_tags=("vless-ws-tls-sb" "vless-hu-tls-sb" "vless-h2-tls-sb" "vmess-ws-tls-sb" "vmess-hu-tls-sb" "vmess-h2-tls-sb" "trojan-ws-tls-sb" "trojan-hu-tls-sb" "trojan-h2-tls-sb")
-  
   local proxies=""
 
   local tag
-  for tag in "${caddy_tags[@]}"; do
+  for tag in "${CADDY_PROTO_TAGS[@]}"; do
     local p_mode=$(get_proto_mode "$tag")
     [[ "$p_mode" == "direct" ]] && continue
 
@@ -2418,13 +2494,7 @@ migrate_h2_host() {
   done
   $changed || return 0
   strip_json_comments "$SBFOLDER/sb.json" >/dev/null
-  # 只重启正在运行的 sing-box
-  if command -v apk >/dev/null 2>&1; then
-    rc-service sing-box status 2>/dev/null | grep -q "started" && rc-service sing-box restart >/dev/null 2>&1
-  else
-    systemctl is-active --quiet sing-box 2>/dev/null && systemctl restart sing-box >/dev/null 2>&1
-  fi
-  return 0
+  restart_running_singbox
 }
 
 sync_configs_from_sb_json() {
@@ -6632,7 +6702,15 @@ modify_protocol_config() {
       local new_mode_desc="Caddy 443 反代模式"
       [[ "$new_mode" == "direct" ]] && new_mode_desc="Sing-Box 直连 TLS 模式"
       
+      if [[ "$new_mode" == "caddy" ]] && port_443_taken; then
+        red "端口 443 已被其他程序占用，无法切换到 Caddy 443 反代模式！" && sleep 2
+        return
+      fi
       set_proto_mode "$sel_tag" "$new_mode"
+      if [[ "$new_mode" == "caddy" ]] && ! caddy_running; then
+        use_caddy="true"
+        caddyservice
+      fi
       
       if [[ "$new_mode" == "direct" ]]; then
         local p_cert=$(bound_cert_type "$sel_tag")
@@ -7266,6 +7344,22 @@ add_protocol() {
     caddy_installed=true
   fi
 
+  # 443 被其他程序占用时不使用 Caddy，新增的协议改为直连
+  if $need_caddy_any; then
+    local new_mode="caddy"
+    if port_443_taken; then
+      yellow "\n检测到端口 443 已被其他程序占用，新增的协议将直连 Sing-Box。"
+      need_caddy_any=false
+      new_mode="direct"
+    fi
+    # 先记下已有协议的传输模式，否则安装 Caddy 后无法区分
+    repair_proto_modes
+    local tag_a
+    for tag_a in "${to_add_tags[@]}"; do
+      [[ " ${CADDY_PROTO_TAGS[*]} " == *" $tag_a "* ]] && set_proto_mode "$tag_a" "$new_mode"
+    done
+  fi
+
   if $need_tls_any && ! $has_tls; then
     blue "\n新增的协议需要配置 SSL 证书。"
     if $need_caddy_any; then
@@ -7276,19 +7370,10 @@ add_protocol() {
       use_caddy="false"
       inscertificate
     fi
-  elif $need_caddy_any && ! $caddy_installed; then
-    blue "\n检测到新增协议需要使用 443 Caddy 反代，但当前未安装 Caddy。正在安装配置 Caddy..."
+  elif $need_caddy_any && { ! $caddy_installed || ! caddy_running; }; then
+    # 沿用已有的证书，不重新生成，否则之前导出的指纹会失效
+    $caddy_installed || blue "\n检测到新增协议需要使用 443 Caddy 反代，但当前未安装 Caddy。正在安装配置 Caddy..."
     use_caddy="true"
-    if [[ -f /var/Sing-Box-DuolaD/domain.log ]]; then
-      cert_type="domain"
-      ym_domain=$(cat /var/Sing-Box-DuolaD/domain.log)
-      tls_sni="$ym_domain"
-    elif [[ -f /var/Sing-Box-DuolaD/cert_type.log ]]; then
-      cert_type=$(cat /var/Sing-Box-DuolaD/cert_type.log)
-    else
-      cert_type="self"
-    fi
-    setup_caddy_cert
     caddyservice
   fi
 
@@ -7403,12 +7488,9 @@ delete_protocol() {
   fi
 
   local has_caddy_remaining=false
-  for var_item in "${remaining_vars[@]}"; do
-    if [[ "$var_item" == "vl_ws_tls" || "$var_item" == "vl_hu_tls" || "$var_item" == "vl_h2_tls" || \
-          "$var_item" == "vm_ws_tls" || "$var_item" == "vm_hu_tls" || "$var_item" == "vm_h2_tls" || \
-          "$var_item" == "tr_ws_tls" || "$var_item" == "tr_hu_tls" || "$var_item" == "tr_h2_tls" ]]; then
-      has_caddy_remaining=true
-    fi
+  # 直连协议不需要 Caddy
+  for tag in "${CADDY_PROTO_TAGS[@]}"; do
+    [[ -f "$SBFOLDER/conf/${tag}.json" && "$(get_proto_mode "$tag")" == "caddy" ]] && has_caddy_remaining=true
   done
 
   local has_tls_remaining=false
@@ -12369,5 +12451,6 @@ if [ -f "$SBFOLDER/sb.json" ]; then
   repair_caddy_self_cert
   migrate_cert_renewal
   migrate_h2_host
+  repair_proto_modes
 fi
 sb
