@@ -6909,10 +6909,7 @@ modify_protocol_config() {
   fi
 
   local need_ssl=false
-  # VMess-QUIC 目前不提供单独更换证书的选项
-  if is_tls_proto "$sel_tag" && [[ "$sel_var" != "vm_quic" ]]; then
-    need_ssl=true
-  fi
+  is_tls_proto "$sel_tag" && need_ssl=true
 
   echo
   green "请选择要更改的配置项："
