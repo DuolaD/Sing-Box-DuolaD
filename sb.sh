@@ -413,12 +413,19 @@ caddy_running() {
   systemctl is-active --quiet caddy 2>/dev/null || rc-service caddy status 2>/dev/null | grep -q "started"
 }
 
+# 从 Caddy 的输出中取出最后一条错误；旧版格式是“Error: 原因”，新版是 JSON
+caddy_error() {
+  local line=$(grep -E '^Error|"level":"(error|fatal)"' | tail -n 1)
+  [[ "$line" == "{"* ]] && line=$(jq -r '.msg + (if .error then ": " + (.error | tostring) else "" end)' <<< "$line" 2>/dev/null)
+  [[ -n "$line" ]] && echo "${line:0:500}"
+}
+
 # 检查 Caddy 配置和证书能否加载，失败时显示原因
 check_caddyfile() {
   local out
   out=$(/usr/local/bin/caddy validate --config "$1" --adapter caddyfile 2>&1) && return 0
   red "Caddy 配置检查未通过，没有应用新配置："
-  echo "$out" | grep -i 'error' | tail -n 1 | cut -c1-500
+  caddy_error <<< "$out"
   return 1
 }
 
@@ -443,7 +450,7 @@ restart_caddy() {
     sleep 0.5
   done
   red "Caddy 启动失败，使用 443 反代的节点暂时无法连接！"
-  reason=$(journalctl -u caddy -n 30 --no-pager -o cat 2>/dev/null | grep '^Error' | tail -n 1 | cut -c1-500)
+  reason=$(journalctl -u caddy -n 30 --no-pager -o cat 2>/dev/null | caddy_error)
   if [[ -n "$reason" ]]; then
     echo "$reason"
   elif ss -tlnp | grep -E ':443\b' | grep -qv caddy; then
@@ -2343,31 +2350,87 @@ setup_caddy_cert() {
   fi
 }
 
+# 更换版本时，要同时换成官方 checksums.txt 中对应的 SHA-512
+CADDY_VERSION="2.11.9"
+
+caddy_sha512() {
+  case "$1" in
+    amd64) echo "0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75" ;;
+    arm64) echo "9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0" ;;
+    armv6) echo "bfd9b415660caccaf5efbba2a8828eb9e61e31609ee6a62d532e70ef1f419e2ba420fdfd1e16c13e4896c33557813f87fddc849de57400eac34c4635f413bc0c" ;;
+  esac
+}
+
+installed_caddy_version() {
+  /usr/local/bin/caddy version 2>/dev/null | head -n 1 | sed 's/^v//; s/[^0-9.].*//'
+}
+
+# 已安装的 Caddy 比脚本指定的版本旧
+caddy_outdated() {
+  local cur=$(installed_caddy_version)
+  [[ -n "$cur" && "$cur" != "$CADDY_VERSION" && "$(printf '%s\n' "$cur" "$CADDY_VERSION" | sort -V | head -n 1)" == "$cur" ]]
+}
+
+# 下载 Caddy 到 $1，SHA-512 与官方公布的一致才使用
+download_caddy() {
+  local arch="$cpu" tmp url sum
+  [[ "$cpu" == "armv7" ]] && arch="armv6"
+  url="https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_${arch}.tar.gz"
+  tmp=$(mktemp -d) || return 1
+  blue "正在下载 Caddy v${CADDY_VERSION}..."
+  if ! curl -fL -# --connect-timeout 15 --retry 2 -o "$tmp/caddy.tar.gz" "$url"; then
+    rm -rf "$tmp"
+    red "Caddy 下载失败，请检查 VPS 能否访问 GitHub"
+    return 1
+  fi
+  sum=$(sha512sum "$tmp/caddy.tar.gz" | awk '{print $1}')
+  if [[ -z "$sum" || "$sum" != "$(caddy_sha512 "$arch")" ]]; then
+    rm -rf "$tmp"
+    red "Caddy 文件校验失败 (SHA-512 与官方不一致)，没有安装"
+    return 1
+  fi
+  # /tmp 可能禁止执行程序，复制到目标目录后再检查能否运行
+  if tar -xzf "$tmp/caddy.tar.gz" -C "$tmp" caddy && cp "$tmp/caddy" "$1.tmp" && chown root:root "$1.tmp" && \
+     chmod 755 "$1.tmp" && "$1.tmp" version >/dev/null 2>&1 && mv -f "$1.tmp" "$1"; then
+    rm -rf "$tmp"
+    return 0
+  fi
+  rm -rf "$tmp" "$1.tmp"
+  red "Caddy 安装失败，请检查磁盘空间或系统架构"
+  return 1
+}
+
+# 更新已安装的 Caddy；新版无法使用时换回原来的版本
+update_caddy() {
+  local bin=/usr/local/bin/caddy cur=$(installed_caddy_version) running=false
+  if ! caddy_outdated; then
+    green "Caddy 已是最新：v$cur"
+    return 0
+  fi
+  caddy_running && running=true
+  download_caddy "$bin.new" || return 1
+  cp -p "$bin" "$bin.old" && mv -f "$bin.new" "$bin" || { rm -f "$bin.new" "$bin.old"; red "Caddy 更新失败，请检查磁盘空间"; return 1; }
+  if { [[ ! -f /etc/caddy/Caddyfile ]] || check_caddyfile /etc/caddy/Caddyfile; } && { ! $running || restart_caddy; }; then
+    rm -f "$bin.old"
+    blue "Caddy 已从 v$cur 更新到 v$(installed_caddy_version)"
+    return 0
+  fi
+  mv -f "$bin.old" "$bin"
+  red "Caddy 更新失败，已换回 v$cur"
+  $running && restart_caddy
+  return 1
+}
+
 caddyservice() {
   [[ "$use_caddy" != "true" ]] && return 0
   
   if [[ ! -f /usr/local/bin/caddy ]]; then
     echo
-    blue "正在下载并安装 Caddy..."
-    local cver="2.8.4"
-    local arch_name="amd64"
-    case "$cpu" in
-      arm64) arch_name="arm64" ;;
-      armv7) arch_name="armv6" ;;
-      amd64) arch_name="amd64" ;;
-    esac
-    local caddy_url="https://github.com/caddyserver/caddy/releases/download/v${cver}/caddy_${cver}_linux_${arch_name}.tar.gz"
-    mkdir -p /tmp/caddy
-    if curl -sL "$caddy_url" -o /tmp/caddy/caddy.tar.gz; then
-      tar -zxf /tmp/caddy/caddy.tar.gz -C /tmp/caddy
-      mv -f /tmp/caddy/caddy /usr/local/bin/caddy
-      chmod +x /usr/local/bin/caddy
-      rm -rf /tmp/caddy
-      blue "Caddy 安装成功"
-    else
-      red "Caddy 下载失败！"
-      exit 1
+    if ! download_caddy /usr/local/bin/caddy; then
+      caddy_ok=false
+      return 1
     fi
+    blue "Caddy v$(installed_caddy_version) 安装成功"
   fi
 
   local config_ok=true
@@ -6870,7 +6933,7 @@ modify_protocol_config() {
         use_caddy="true"
         if ! caddyservice; then
           set_proto_mode "$sel_tag" "$cur_mode"
-          write_caddyfile
+          [[ -f /usr/local/bin/caddy ]] && write_caddyfile
           red "没有切换传输模式，该协议仍为直连" && sleep 2
           return
         fi
@@ -7543,6 +7606,14 @@ add_protocol() {
     $caddy_installed || blue "\n检测到新增协议需要使用 443 Caddy 反代，但当前未安装 Caddy。正在安装配置 Caddy..."
     use_caddy="true"
     caddyservice
+  fi
+
+  # Caddy 没有装上时改为直连，节点仍可使用
+  if $need_caddy_any && [[ ! -f /usr/local/bin/caddy ]]; then
+    yellow "没有安装 Caddy，新增的协议将直连 Sing-Box，之后可以在【修改现有协议配置】中切换到反代"
+    for tag_a in "${to_add_tags[@]}"; do
+      [[ " ${CADDY_PROTO_TAGS[*]} " == *" $tag_a "* ]] && set_proto_mode "$tag_a" "direct"
+    done
   fi
 
   local v_add
@@ -10994,8 +11065,18 @@ upsbcroe() {
   green "1: 升级/切换 Sing-box 最新正式版 v$latcore  ${bblue}${lat}${plain}"
   green "2: 升级/切换 Sing-box 最新测试版 v$precore  ${bblue}${pre}${plain}"
   green "3: 切换 Sing-box 某个正式版或测试版，需指定版本号 (建议 1.11.0 及以上版本)"
+  local caddy_cur=""
+  if [[ -f /usr/local/bin/caddy ]]; then
+    caddy_cur=$(installed_caddy_version)
+    green "4: 更新 Caddy 到 v$CADDY_VERSION  ${bblue}【已安装v$caddy_cur】${plain}"
+  fi
   green "0: 返回上层"
-  readp "请选择【0-3】:" menu
+  readp "请选择【0-$([[ -n "$caddy_cur" ]] && echo 4 || echo 3)】:" menu
+  if [[ "$menu" = "4" && -n "$caddy_cur" ]]; then
+    update_caddy
+    sleep 3 && sb
+    return
+  fi
   if [ "$menu" = "1" ]; then
     upcore=$(curl -Ls https://github.com/SagerNet/sing-box/releases/latest | grep -oP 'tag/v\K[0-9.]+' | head -n 1)
   elif [ "$menu" = "2" ]; then
@@ -12407,6 +12488,11 @@ installsingbox() {
   inssbjsonser
   sbservice
   caddyservice
+  if [[ "$use_caddy" == "true" && ! -f /usr/local/bin/caddy ]]; then
+    yellow "没有安装 Caddy，已改为直连 Sing-Box，之后可以在【修改现有协议配置】中切换到反代"
+    use_caddy="false"
+    repair_proto_modes
+  fi
   get_script_release_info
   [[ -n "$SCRIPT_VERSION" ]] && echo "$SCRIPT_VERSION" > "$SBFOLDER/v" || ([[ -n "$latestV" ]] && echo "$latestV" > "$SBFOLDER/v")
   lnsb
@@ -12451,7 +12537,7 @@ sb() {
   green " 5. 域名分流设置"
   green " 6. 关闭/重启 Sing-box"   
   green " 7. 更新 Sing-box 脚本"
-  green " 8. 更新/切换/指定 Sing-box 内核版本"
+  green " 8. 更新/切换/指定 Sing-box 内核版本，更新 Caddy"
   white "--------------------------------------------------------------------------------"
   green " 9. 刷新并查看节点 【Mihomo/SFA+SFI+SFW三合一配置/分享链接】"
   green "10. 查看运行日志 (Sing-box / 本地代理 / Argo)"
@@ -12507,6 +12593,9 @@ sb() {
           echo -e "检测到最新 Sing-box 测试版内核：${yellow}${precore}${plain} (可选择8进行更新)"
           echo -e "\n当前 Sing-box 最新正式版内核：${bblue}${latcore}${plain} (可切换)"
         fi
+      fi
+      if [[ -f /usr/local/bin/caddy ]] && caddy_outdated; then
+        echo -e "\n当前 Caddy 版本：${bblue}$(installed_caddy_version)${plain}，可更新到 ${yellow}${CADDY_VERSION}${plain} (可选择8进行更新)"
       fi
     else
       echo -e "\n当前 Sing-box 最新正式版内核：${bblue}${latcore}${plain}"
