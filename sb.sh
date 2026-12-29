@@ -634,6 +634,8 @@ repair_proto_paths() {
     [[ -f "$file" && "$(get_proto_mode "$tag")" == "caddy" ]] || continue
     route=$(jq -r '.inbounds[0] | "\(.transport.path) \(if (.tag | endswith("-h2-tls-sb")) then "https://" else "" end)127.0.0.1:\(.listen_port)"' "$file" 2>/dev/null)
     grep -qE "reverse_proxy ${route//./\\.}( |\$)" /etc/caddy/Caddyfile 2>/dev/null || changed=true
+    # 旧版没有伪装网站
+    grep -q "root \* $CADDY_SITE" /etc/caddy/Caddyfile 2>/dev/null || changed=true
   done
   $changed || return 0
   write_caddyfile
@@ -2068,6 +2070,55 @@ protos_using_cert() {
 }
 
 # 生成 Caddyfile；新配置检查未通过时返回 1，原来的配置不变
+# 伪装网站：访问首页或未匹配的路径时，看到的是一个普通网站
+# 只在文件不存在时生成，可以换成自己的网页；内容随机组合，避免每台服务器都一样
+CADDY_SITE=/var/Sing-Box-DuolaD/www
+
+create_caddy_site() {
+  local names=("Northfield" "Maple Lane" "Harbour" "Lantern" "Willow" "Stonebridge" "Juniper" "Riverside" "Copper" "Meadow")
+  local kinds=("Notes" "Journal" "Studio" "Workshop" "Garden" "Library")
+  local texts=("A small collection of notes and photographs." "Occasional writing about books, walks and coffee." "Things made slowly, one weekend at a time."
+    "Sketches, recipes and other unfinished projects." "A quiet corner for ideas worth keeping." "Field notes from everyday life.")
+  local fonts=("Georgia, serif" "Helvetica, Arial, sans-serif" "Verdana, sans-serif" "Palatino, serif")
+  local title="${names[RANDOM % ${#names[@]}]} ${kinds[RANDOM % ${#kinds[@]}]}"
+  local text="${texts[RANDOM % ${#texts[@]}]}" font="${fonts[RANDOM % ${#fonts[@]}]}"
+  local hue=$((RANDOM % 360)) width=$((RANDOM % 13 + 32))
+  local head="<!DOCTYPE html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<style>
+body { font-family: $font; max-width: ${width}rem; margin: 15vh auto; padding: 0 1.5rem; line-height: 1.6; color: hsl($hue, 15%, 20%); background: hsl($hue, 30%, 97%); }
+a { color: hsl($hue, 50%, 35%); }
+</style>"
+
+  mkdir -p "$CADDY_SITE" || return 1
+  [[ -f "$CADDY_SITE/index.html" ]] || cat > "$CADDY_SITE/index.html" <<EOF
+$head
+<title>$title</title>
+</head>
+<body>
+<h1>$title</h1>
+<p>$text</p>
+<p>New entries are on the way. Please check back soon.</p>
+</body>
+</html>
+EOF
+  [[ -f "$CADDY_SITE/404.html" ]] || cat > "$CADDY_SITE/404.html" <<EOF
+$head
+<title>Page not found</title>
+</head>
+<body>
+<h1>Page not found</h1>
+<p>The page you are looking for does not exist. <a href="/">Back to the home page</a></p>
+</body>
+</html>
+EOF
+  chmod 755 "$CADDY_SITE"
+  chmod 644 "$CADDY_SITE/index.html" "$CADDY_SITE/404.html"
+}
+
 write_caddyfile() {
   local clean_json=$(strip_json_comments "$SBFOLDER/sb.json")
   
@@ -2120,6 +2171,16 @@ EOF
     return
   fi
   restore_self_cert
+
+  # 其他路径由伪装网站处理，不存在的页面返回 404
+  create_caddy_site
+  proxies+="  root * $CADDY_SITE
+  file_server
+  handle_errors 404 {
+    rewrite * /404.html
+    file_server
+  }
+"
 
   # 每个站点都包含全部路由，并加载所有已部署的证书，由 Caddy 按 SNI 选择
   # 这样更换协议绑定的证书后，之前导出的链接仍能连接
@@ -2473,6 +2534,7 @@ caddyservice() {
       return 1
     fi
     blue "Caddy v$(installed_caddy_version) 安装成功"
+    blue "443 端口的伪装网站在 $CADDY_SITE，可以换成自己的网页"
   fi
 
   local config_ok=true
