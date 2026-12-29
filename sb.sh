@@ -908,16 +908,38 @@ anport() {
   port_an=$port
 }
 
+# 端口是否已分配给某个协议 (包括刚选定、还没有写入配置的)
+port_assigned() {
+  local var port_var
+  for var in "${PROTO_VARS[@]}"; do
+    port_var="port_$var"
+    [[ "${!port_var}" == "$1" ]] && return 0
+  done
+  return 1
+}
+
+is_port_in_use() {
+  port_assigned "$1" || ss -tunl | awk '{print $5}' | sed 's/.*://' | grep -qx "$1"
+}
+
+# 随机选择一个空闲端口。通常以 $(...) 调用，结果存入 port_xxx 后才算已分配
 get_random_free_port() {
   local free_port
   while true; do
     free_port=$(shuf -i 10000-65535 -n 1)
-    if [[ -z $(ss -tunlp | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$free_port") ]] && \
-       [[ -z $(ss -tunlp | grep -w udp | awk '{print $5}' | sed 's/.*://g' | grep -w "$free_port") ]]; then
-      echo "$free_port"
-      break
-    fi
+    is_port_in_use "$free_port" || break
   done
+  echo "$free_port"
+}
+
+# 优先选择 CDN 支持的端口，参数为是否启用 TLS
+get_cdn_port() {
+  local p ports="8080 8880 2052 2082 2086 2095"
+  [[ "$1" == "true" ]] && ports="2053 2083 2087 2096 8443"
+  for p in $(shuf -e $ports); do
+    is_port_in_use "$p" || { echo "$p"; return 0; }
+  done
+  get_random_free_port
 }
 
 insport() {
@@ -927,54 +949,11 @@ insport() {
   yellow "2：自定义选定协议端口。请确保VPS后台已开放指定的端口"
   readp "请输入【1-2】:" port_choice
   
-  local allocated_ports=()
-
-  is_port_in_use() {
-    local p="$1"
-    if [[ -n $(ss -tunlp | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$p") ]] || \
-       [[ -n $(ss -tunlp | grep -w udp | awk '{print $5}' | sed 's/.*://g' | grep -w "$p") ]]; then
-      return 0
-    fi
-    local check
-    for check in "${allocated_ports[@]}"; do
-      if [[ "$check" == "$p" ]]; then
-        return 0
-      fi
-    done
-    return 1
-  }
-
-  get_random_free_port() {
-    local free_port
-    while true; do
-      free_port=$(shuf -i 10000-65535 -n 1)
-      if ! is_port_in_use "$free_port"; then
-        allocated_ports+=("$free_port")
-        echo "$free_port"
-        break
-      fi
-    done
-  }
-  
-  get_cdn_port() {
-    local is_tls="$1"
-    local ports
-    if [[ "$is_tls" == "true" ]]; then
-      ports=("2053" "2083" "2087" "2096" "8443")
-    else
-      ports=("8080" "8880" "2052" "2082" "2086" "2095")
-    fi
-    local p
-    local shuffled_ports=($(shuf -e "${ports[@]}"))
-    for p in "${shuffled_ports[@]}"; do
-      if ! is_port_in_use "$p"; then
-        allocated_ports+=("$p")
-        echo "$p"
-        return 0
-      fi
-    done
-    get_random_free_port
-  }
+  # 清除之前安装留下的端口
+  local var
+  for var in "${PROTO_VARS[@]}"; do
+    printf -v "port_$var" ''
+  done
 
   custom_port_prompt() {
     local name="$1"
@@ -986,17 +965,9 @@ insport() {
         break
       else
         chooseport
-        local dup=false
-        for check in "${allocated_ports[@]}"; do
-          if [[ "$check" == "$port" ]]; then
-            dup=true
-            break
-          fi
-        done
-        if $dup; then
+        if port_assigned "$port"; then
           red "该端口已分配给本次安装的其他协议，请重新输入！"
         else
-          allocated_ports+=("$port")
           break
         fi
       fi
@@ -7439,60 +7410,6 @@ add_protocol() {
     blue "\n配置协议 [$sel_name]："
 
     # Get port for new protocol
-    local allocated_ports=()
-    local tag_p
-    for tag_p in "${PROTO_TAGS[@]}"; do
-      local p_val=$(query_inbound_port "$tag_p")
-      [[ -n "$p_val" ]] && allocated_ports+=("$p_val")
-    done
-
-    is_port_in_use() {
-      local p="$1"
-      if [[ -n $(ss -tunlp | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$p") ]] || \
-         [[ -n $(ss -tunlp | grep -w udp | awk '{print $5}' | sed 's/.*://g' | grep -w "$p") ]]; then
-        return 0
-      fi
-      local check
-      for check in "${allocated_ports[@]}"; do
-        if [[ "$check" == "$p" ]]; then
-          return 0
-        fi
-      done
-      return 1
-    }
-
-    get_random_free_port() {
-      local free_port
-      while true; do
-        free_port=$(shuf -i 10000-65535 -n 1)
-        if ! is_port_in_use "$free_port"; then
-          allocated_ports+=("$free_port")
-          echo "$free_port"
-          break
-        fi
-      done
-    }
-
-    get_cdn_port() {
-      local is_tls="$1"
-      local ports
-      if [[ "$is_tls" == "true" ]]; then
-        ports=("2053" "2083" "2087" "2096" "8443")
-      else
-        ports=("8080" "8880" "2052" "2082" "2086" "2095")
-      fi
-      local p
-      local shuffled_ports=($(shuf -e "${ports[@]}"))
-      for p in "${shuffled_ports[@]}"; do
-        if ! is_port_in_use "$p"; then
-          allocated_ports+=("$p")
-          echo "$p"
-          return 0
-        fi
-      done
-      get_random_free_port
-    }
-
     local port=""
     readp "请设置 ${sel_name} 的端口 (回车自动分配可用端口)：" custom_p
     if [[ -n "$custom_p" ]]; then
