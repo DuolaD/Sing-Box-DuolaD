@@ -427,13 +427,86 @@ forget_proto() {
 detect_proto_mode() {
   local file="$SBFOLDER/conf/${1}.json"
   local port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
-  if [[ -n "$port" ]] && grep -qE "reverse_proxy /[^ ]+ (https://)?127\.0\.0\.1:${port}( |$)" /etc/caddy/Caddyfile 2>/dev/null; then
+  if [[ -n "$port" ]] && grep -qE "reverse_proxy /[^ ]* (https://)?127\.0\.0\.1:${port}( |$)" /etc/caddy/Caddyfile 2>/dev/null; then
     echo "caddy"
   elif [[ "$(jq -r '.inbounds[0].tls.enabled' "$file" 2>/dev/null)" == "false" ]]; then
     echo "caddy"
   else
     echo "direct"
   fi
+}
+
+# 路径只能用字母、数字和 . _ ~ - /，其他字符在 Caddyfile 或链接中有特殊含义
+valid_path() {
+  [[ "$1" =~ ^/[A-Za-z0-9._~/-]*$ && "$1" != *//* ]]
+}
+
+# 反代协议共用 443 端口，按路径区分，不能重复 (Caddy 匹配路径时不分大小写)
+path_in_use() {
+  local tag other
+  [[ " ${CADDY_PROTO_TAGS[*]} " == *" $1 "* ]] || return 1
+  for tag in "${CADDY_PROTO_TAGS[@]}"; do
+    [[ "$tag" == "$1" ]] && continue
+    other=$(jq -r '.inbounds[0].transport.path // empty' "$SBFOLDER/conf/${tag}.json" 2>/dev/null)
+    [[ -n "$other" && "${other,,}" == "${2,,}" ]] && return 0
+  done
+  return 1
+}
+
+# 反代协议的路径重复或无法使用时换成新的随机路径；有改动时返回 0
+# 参数为刚切换到反代的协议，重复时优先改它
+fix_caddy_paths() {
+  local tag file path seen=" " changed=1
+  for tag in "${CADDY_PROTO_TAGS[@]/#${1:-none}/}" ${1:-}; do
+    file="$SBFOLDER/conf/${tag}.json"
+    [[ -n "$tag" && -f "$file" && "$(get_proto_mode "$tag")" == "caddy" ]] || continue
+    path=$(jq -r '.inbounds[0].transport.path // empty' "$file" 2>/dev/null)
+    if ! valid_path "$path" || [[ "$seen" == *" ${path,,} "* ]]; then
+      path="/$(cat /proc/sys/kernel/random/uuid)"
+      jq --arg p "$path" '.inbounds[0].transport.path = $p' "$file" > "$file.tmp" && cat "$file.tmp" > "$file" && changed=0
+      rm -f "$file.tmp"
+    fi
+    seen+="${path,,} "
+  done
+  return $changed
+}
+
+# 修复旧版留下的问题：反代路径重复、Caddy 转发路径与入站不一致、AnyTLS 多出 uuid 导致 sing-box 无法启动
+repair_proto_paths() {
+  local tag file route changed=false
+  file="$SBFOLDER/conf/anytls-sb.json"
+  if jq -e '.inbounds[0].users[0] | has("uuid")' "$file" >/dev/null 2>&1; then
+    jq 'del(.inbounds[0].users[0].uuid)' "$file" > "$file.tmp" && cat "$file.tmp" > "$file"
+    rm -f "$file.tmp"
+    strip_json_comments "$SBFOLDER/sb.json" >/dev/null
+    # 只重新启动因此失败的 sing-box，用户主动停止的不启动
+    if command -v apk >/dev/null 2>&1; then
+      restart_running_singbox
+    elif systemctl is-failed --quiet sing-box 2>/dev/null; then
+      systemctl restart sing-box >/dev/null 2>&1
+    fi
+  fi
+
+  [[ -f /usr/local/bin/caddy ]] || return 0
+  if fix_caddy_paths; then
+    strip_json_comments "$SBFOLDER/sb.json" >/dev/null
+    restart_running_singbox
+  fi
+  for tag in "${CADDY_PROTO_TAGS[@]}"; do
+    file="$SBFOLDER/conf/${tag}.json"
+    [[ -f "$file" && "$(get_proto_mode "$tag")" == "caddy" ]] || continue
+    route=$(jq -r '.inbounds[0] | "\(.transport.path) \(if (.tag | endswith("-h2-tls-sb")) then "https://" else "" end)127.0.0.1:\(.listen_port)"' "$file" 2>/dev/null)
+    grep -qE "reverse_proxy ${route//./\\.}( |\$)" /etc/caddy/Caddyfile 2>/dev/null || changed=true
+  done
+  $changed || return 0
+  write_caddyfile
+  # 只重启正在运行的 Caddy
+  if command -v apk >/dev/null 2>&1; then
+    rc-service caddy status 2>/dev/null | grep -q "started" && rc-service caddy restart >/dev/null 2>&1
+  else
+    systemctl is-active --quiet caddy 2>/dev/null && systemctl restart caddy >/dev/null 2>&1
+  fi
+  return 0
 }
 
 # 补上缺少的传输模式记录，并修正与模式不符的 TLS 开关 (旧版新增或删除协议时会一起改掉)
@@ -1631,6 +1704,11 @@ inssbjsonser() {
         local jq_filter='(.inbounds[] | select(.tag == $tag) | .tls) |= (.certificate_path = $cert | .key_path = $key)'
         config_json=$(echo "$config_json" | jq --arg tag "$tag" --arg cert "$cpath" --arg key "$kpath" "$jq_filter")
       fi
+      # 保留自定义的路径和 TUIC 密码
+      config_json=$(echo "$config_json" | jq --arg tag "$tag" --argjson old "$(jq '.inbounds[0]' "$f_conf")" '
+        (.inbounds[] | select(.tag == $tag)) |= (
+          (if .transport.path and $old.transport.path then .transport.path = $old.transport.path else . end)
+          | (if .type == "tuic" and .users[0].uuid == $old.users[0].uuid then .users = $old.users else . end))')
     fi
   done
 
@@ -1887,14 +1965,12 @@ write_caddyfile() {
     [[ "$p_mode" == "direct" ]] && continue
 
     local port=$(echo "$clean_json" | jq -r ".inbounds[] | select(.tag == \"$tag\") | .listen_port // empty" 2>/dev/null | head -n 1)
-    local path=""
-    if [[ "$tag" =~ "trojan" ]]; then
-      path=$(echo "$clean_json" | jq -r ".inbounds[] | select(.tag == \"$tag\") | .users[0].password // empty" 2>/dev/null | head -n 1)
-    else
-      path=$(echo "$clean_json" | jq -r ".inbounds[] | select(.tag == \"$tag\") | .users[0].uuid // empty" 2>/dev/null | head -n 1)
-    fi
+    local path=$(echo "$clean_json" | jq -r ".inbounds[] | select(.tag == \"$tag\") | .transport.path // empty" 2>/dev/null | head -n 1)
+    # 跳过 Caddyfile 无法使用的路径，以免影响其他节点
+    valid_path "$path" || continue
+    path="${path#/}"
 
-    if [[ -n "$port" && -n "$path" ]]; then
+    if [[ -n "$port" ]]; then
       local proxy_directive=""
       if [[ "$tag" =~ "-h2-tls" ]]; then
         proxy_directive="  reverse_proxy /$path https://127.0.0.1:$port {
@@ -2613,6 +2689,19 @@ result_vl_vm_hy_tu() {
   uuid_vl_h2=$(echo "$clean_json" | jq -r '.inbounds[] | select(.tag == "vless-h2-tls-sb") | .users[0].uuid // empty' 2>/dev/null | head -n 1)
   uuid_tr_h2_tls=$(echo "$clean_json" | jq -r '.inbounds[] | select(.tag == "trojan-h2-tls-sb") | .users[0].password // empty' 2>/dev/null | head -n 1)
   uuid_vl_h2_re=$(echo "$clean_json" | jq -r '.inbounds[] | select(.tag == "vless-h2-reality-sb") | .users[0].uuid // empty' 2>/dev/null | head -n 1)
+
+  # 路径和 TUIC 密码可以单独修改，不一定等于 UUID；epath_ 和 epass_ 是用于链接的 URL 编码
+  local path_vars="vless-ws-tls-sb:vl_ws vless-hu-tls-sb:vl_hu vmess-ws-sb:vm_ws vmess-ws-tls-sb:vm_ws_tls vmess-hu-tls-sb:vm_hu_tls trojan-ws-tls-sb:tr_ws_tls trojan-hu-tls-sb:tr_hu_tls vmess-h2-tls-sb:vm_h2_tls vless-h2-tls-sb:vl_h2 trojan-h2-tls-sb:tr_h2_tls vless-h2-reality-sb:vl_h2_re"
+  local item val
+  for item in $path_vars; do
+    val=$(jq -r --arg tag "${item%%:*}" '.inbounds[] | select(.tag == $tag) | .transport.path // empty' <<< "$clean_json" 2>/dev/null | head -n 1)
+    val="${val#/}"
+    printf -v "path_${item##*:}" '%s' "$val"
+    printf -v "epath_${item##*:}" '%s' "$(jq -rn --arg p "/$val" '$p | @uri')"
+  done
+  pass_tu=$(jq -r '.inbounds[] | select(.tag == "tuic5-sb") | .users[0].password // empty' <<< "$clean_json" 2>/dev/null | head -n 1)
+  epass_tu=$(jq -rn --arg p "$pass_tu" '$p | @uri')
+
   socks_username=$(echo "$clean_json" | jq -r '.inbounds[] | select(.tag == "socks-sb") | .users[0].username // empty' 2>/dev/null | head -n 1)
   socks_password=$(echo "$clean_json" | jq -r '.inbounds[] | select(.tag == "socks-sb") | .users[0].password // empty' 2>/dev/null | head -n 1)
   
@@ -2729,8 +2818,8 @@ resvless() {
     if [[ "$server_ip" = "dual" ]]; then
       local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
       local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-      local vl_ws_link_v4="vless://$uuid_vl_ws@$v4_addr:$p_vl_ws?encryption=none&security=tls&sni=$tls_sni&type=ws&path=%2F${uuid_vl_ws}&${vl_tls_params}#vl-ws-tls-$hostname-IPV4"
-      local vl_ws_link_v6="vless://$uuid_vl_ws@[$v6_addr]:$p_vl_ws?encryption=none&security=tls&sni=$tls_sni&type=ws&path=%2F${uuid_vl_ws}&${vl_tls_params}#vl-ws-tls-$hostname-IPV6"
+      local vl_ws_link_v4="vless://$uuid_vl_ws@$v4_addr:$p_vl_ws?encryption=none&security=tls&sni=$tls_sni&type=ws&path=${epath_vl_ws}&${vl_tls_params}#vl-ws-tls-$hostname-IPV4"
+      local vl_ws_link_v6="vless://$uuid_vl_ws@[$v6_addr]:$p_vl_ws?encryption=none&security=tls&sni=$tls_sni&type=ws&path=${epath_vl_ws}&${vl_tls_params}#vl-ws-tls-$hostname-IPV6"
       echo -e "$vl_ws_link_v4\n$vl_ws_link_v6" > "$SBFOLDER/vl_ws_tls.txt"
       red "🚀【 vless-ws-tls-IPV4 】节点信息如下：" && sleep 1
       echo -e "${yellow}$vl_ws_link_v4${plain}\n"
@@ -2739,7 +2828,7 @@ resvless() {
       echo -e "${yellow}$vl_ws_link_v6${plain}\n"
       print_qr "$vl_ws_link_v6"
     else
-      local vl_ws_link="vless://$uuid_vl_ws@$(format_uri_host "$s_ip_ws"):$p_vl_ws?encryption=none&security=tls&sni=$tls_sni&type=ws&path=%2F${uuid_vl_ws}&${vl_tls_params}#vl-ws-tls-$hostname-$ip_tag"
+      local vl_ws_link="vless://$uuid_vl_ws@$(format_uri_host "$s_ip_ws"):$p_vl_ws?encryption=none&security=tls&sni=$tls_sni&type=ws&path=${epath_vl_ws}&${vl_tls_params}#vl-ws-tls-$hostname-$ip_tag"
       echo "$vl_ws_link" > "$SBFOLDER/vl_ws_tls.txt"
       red "🚀【 vless-ws-tls-$ip_tag 】节点信息如下：" && sleep 2
       echo -e "${yellow}$vl_ws_link${plain}\n"
@@ -2756,8 +2845,8 @@ resvless() {
     if [[ "$server_ip" = "dual" ]]; then
       local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
       local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-      local vl_hu_link_v4="vless://$uuid_vl_hu@$v4_addr:$p_vl_hu?encryption=none&security=tls&sni=$tls_sni&type=httpupgrade&path=%2F${uuid_vl_hu}&${vl_tls_params}#vl-hu-tls-$hostname-IPV4"
-      local vl_hu_link_v6="vless://$uuid_vl_hu@[$v6_addr]:$p_vl_hu?encryption=none&security=tls&sni=$tls_sni&type=httpupgrade&path=%2F${uuid_vl_hu}&${vl_tls_params}#vl-hu-tls-$hostname-IPV6"
+      local vl_hu_link_v4="vless://$uuid_vl_hu@$v4_addr:$p_vl_hu?encryption=none&security=tls&sni=$tls_sni&type=httpupgrade&path=${epath_vl_hu}&${vl_tls_params}#vl-hu-tls-$hostname-IPV4"
+      local vl_hu_link_v6="vless://$uuid_vl_hu@[$v6_addr]:$p_vl_hu?encryption=none&security=tls&sni=$tls_sni&type=httpupgrade&path=${epath_vl_hu}&${vl_tls_params}#vl-hu-tls-$hostname-IPV6"
       echo -e "$vl_hu_link_v4\n$vl_hu_link_v6" > "$SBFOLDER/vl_hu_tls.txt"
       red "🚀【 vless-hu-tls-IPV4 】节点信息如下：" && sleep 1
       echo -e "${yellow}$vl_hu_link_v4${plain}\n"
@@ -2766,7 +2855,7 @@ resvless() {
       echo -e "${yellow}$vl_hu_link_v6${plain}\n"
       print_qr "$vl_hu_link_v6"
     else
-      local vl_hu_link="vless://$uuid_vl_hu@$(format_uri_host "$s_ip_hu"):$p_vl_hu?encryption=none&security=tls&sni=$tls_sni&type=httpupgrade&path=%2F${uuid_vl_hu}&${vl_tls_params}#vl-hu-tls-$hostname-$ip_tag"
+      local vl_hu_link="vless://$uuid_vl_hu@$(format_uri_host "$s_ip_hu"):$p_vl_hu?encryption=none&security=tls&sni=$tls_sni&type=httpupgrade&path=${epath_vl_hu}&${vl_tls_params}#vl-hu-tls-$hostname-$ip_tag"
       echo "$vl_hu_link" > "$SBFOLDER/vl_hu_tls.txt"
       red "🚀【 vless-hu-tls-$ip_tag 】节点信息如下：" && sleep 2
       echo -e "${yellow}$vl_hu_link${plain}\n"
@@ -2811,7 +2900,7 @@ resvmess() {
       echo
       echo "分享链接【v2rayn、v2rayng、nekobox、小火箭shadowrocket】"
       local argo_domain=$(argo_temp_domain)
-      local vm_argo_temp_link="vmess://$(echo '{"add":"'$vmadd_argo'","aid":"0","host":"'$argo_domain'","id":"'$uuid_vm_ws'","net":"ws","path":"'$uuid_vm_ws'","port":"443","ps":"'vm-argo-$hostname-$ip_tag'","tls":"tls","sni":"'$argo_domain'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_argo_temp_link="vmess://$(echo '{"add":"'$vmadd_argo'","aid":"0","host":"'$argo_domain'","id":"'$uuid_vm_ws'","net":"ws","path":"'$path_vm_ws'","port":"443","ps":"'vm-argo-$hostname-$ip_tag'","tls":"tls","sni":"'$argo_domain'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
       echo -e "${yellow}$vm_argo_temp_link${plain}"
       echo
       echo "$vm_argo_temp_link" > "$SBFOLDER/vm_ws_argols.txt"
@@ -2831,7 +2920,7 @@ resvmess() {
       red "🚀【 vmess-ws(tls)+Argo-$ip_tag 】固定节点信息如下 (可选择3-8-3，自定义CDN优选地址)：" && sleep 2
       echo
       echo "分享链接【v2rayn、v2rayng、nekobox、小火箭shadowrocket】"
-      local vm_argo_fixed_link="vmess://$(echo '{"add":"'$vmadd_argo'","aid":"0","host":"'$argogd'","id":"'$uuid_vm_ws'","net":"ws","path":"'$uuid_vm_ws'","port":"443","ps":"'vm-argo-$hostname-$ip_tag'","tls":"tls","sni":"'$argogd'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_argo_fixed_link="vmess://$(echo '{"add":"'$vmadd_argo'","aid":"0","host":"'$argogd'","id":"'$uuid_vm_ws'","net":"ws","path":"'$path_vm_ws'","port":"443","ps":"'vm-argo-$hostname-$ip_tag'","tls":"tls","sni":"'$argogd'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
       echo -e "${yellow}$vm_argo_fixed_link${plain}"
       echo
       echo "$vm_argo_fixed_link" > "$SBFOLDER/vm_ws_argogd.txt"
@@ -2841,7 +2930,7 @@ resvmess() {
     echo
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ -f "$SBFOLDER/cfvmadd_local.txt" ]]; then
-      local vm_ws_link="vmess://$(echo '{"add":"'$vmadd_local'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws'","net":"ws","path":"'$uuid_vm_ws'","port":"'$port_vm_ws'","ps":"'vm-ws-$hostname-$ip_tag'","tls":"","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_ws_link="vmess://$(echo '{"add":"'$vmadd_local'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws'","net":"ws","path":"'$path_vm_ws'","port":"'$port_vm_ws'","ps":"'vm-ws-$hostname-$ip_tag'","tls":"","type":"none","v":"2"}' | base64 -w 0)"
       echo "$vm_ws_link" > "$SBFOLDER/vm_ws.txt"
       red "🚀【 vmess-ws-$ip_tag 】节点信息如下 (已启用自定义优选地址)：" && sleep 2
       echo -e "${yellow}$vm_ws_link${plain}\n"
@@ -2849,8 +2938,8 @@ resvmess() {
     elif [[ "$server_ip" = "dual" ]]; then
       local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
       local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-      local vm_ws_link_v4="vmess://$(echo '{"add":"'$v4_addr'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws'","net":"ws","path":"'$uuid_vm_ws'","port":"'$port_vm_ws'","ps":"'vm-ws-$hostname-IPV4'","tls":"","type":"none","v":"2"}' | base64 -w 0)"
-      local vm_ws_link_v6="vmess://$(echo '{"add":"['$v6_addr']","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws'","net":"ws","path":"'$uuid_vm_ws'","port":"'$port_vm_ws'","ps":"'vm-ws-$hostname-IPV6'","tls":"","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_ws_link_v4="vmess://$(echo '{"add":"'$v4_addr'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws'","net":"ws","path":"'$path_vm_ws'","port":"'$port_vm_ws'","ps":"'vm-ws-$hostname-IPV4'","tls":"","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_ws_link_v6="vmess://$(echo '{"add":"['$v6_addr']","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws'","net":"ws","path":"'$path_vm_ws'","port":"'$port_vm_ws'","ps":"'vm-ws-$hostname-IPV6'","tls":"","type":"none","v":"2"}' | base64 -w 0)"
       echo -e "$vm_ws_link_v4\n$vm_ws_link_v6" > "$SBFOLDER/vm_ws.txt"
       red "🚀【 vmess-ws-IPV4 】节点信息如下 (建议选择3-8-1，设置为CDN优选节点)：" && sleep 1
       echo -e "${yellow}$vm_ws_link_v4${plain}\n"
@@ -2859,7 +2948,7 @@ resvmess() {
       echo -e "${yellow}$vm_ws_link_v6${plain}\n"
       print_qr "$vm_ws_link_v6"
     else
-      local vm_ws_link="vmess://$(echo '{"add":"'$server_ipcl'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws'","net":"ws","path":"'$uuid_vm_ws'","port":"'$port_vm_ws'","ps":"'vm-ws-$hostname-$ip_tag'","tls":"","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_ws_link="vmess://$(echo '{"add":"'$server_ipcl'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws'","net":"ws","path":"'$path_vm_ws'","port":"'$port_vm_ws'","ps":"'vm-ws-$hostname-$ip_tag'","tls":"","type":"none","v":"2"}' | base64 -w 0)"
       echo "$vm_ws_link" > "$SBFOLDER/vm_ws.txt"
       red "🚀【 vmess-ws-$ip_tag 】节点信息如下 (建议选择3-8-1，设置为CDN优选节点)：" && sleep 2
       echo -e "${yellow}$vm_ws_link${plain}\n"
@@ -2874,15 +2963,15 @@ resvmess() {
     white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
     if [[ -f "$SBFOLDER/cfvmadd_local.txt" ]]; then
       red "🚀【 vmess-ws-tls-$ip_tag 】节点信息如下 (已启用自定义优选地址)：" && sleep 2
-      local vm_ws_tls_link="vmess://$(echo '{"add":"'$vmadd_local'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws_tls'","net":"ws","path":"'$uuid_vm_ws_tls'","port":"'$p_vm_ws_tls'","ps":"'vm-ws-tls-$hostname-$ip_tag'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_ws_tls_link="vmess://$(echo '{"add":"'$vmadd_local'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws_tls'","net":"ws","path":"'$path_vm_ws_tls'","port":"'$p_vm_ws_tls'","ps":"'vm-ws-tls-$hostname-$ip_tag'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
       echo -e "${yellow}$vm_ws_tls_link${plain}"
       print_qr "$vm_ws_tls_link"
       echo "$vm_ws_tls_link" > "$SBFOLDER/vm_ws_tls.txt"
     elif [[ "$server_ip" = "dual" ]]; then
       local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
       local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-      local vm_ws_tls_link_v4="vmess://$(echo '{"add":"'$v4_addr'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws_tls'","net":"ws","path":"'$uuid_vm_ws_tls'","port":"'$p_vm_ws_tls'","ps":"'vm-ws-tls-$hostname-IPV4'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
-      local vm_ws_tls_link_v6="vmess://$(echo '{"add":"['$v6_addr']","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws_tls'","net":"ws","path":"'$uuid_vm_ws_tls'","port":"'$p_vm_ws_tls'","ps":"'vm-ws-tls-$hostname-IPV6'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_ws_tls_link_v4="vmess://$(echo '{"add":"'$v4_addr'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws_tls'","net":"ws","path":"'$path_vm_ws_tls'","port":"'$p_vm_ws_tls'","ps":"'vm-ws-tls-$hostname-IPV4'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_ws_tls_link_v6="vmess://$(echo '{"add":"['$v6_addr']","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws_tls'","net":"ws","path":"'$path_vm_ws_tls'","port":"'$p_vm_ws_tls'","ps":"'vm-ws-tls-$hostname-IPV6'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
       echo -e "$vm_ws_tls_link_v4\n$vm_ws_tls_link_v6" > "$SBFOLDER/vm_ws_tls.txt"
       red "🚀【 vmess-ws-tls-IPV4 】节点信息如下 (建议选择3-8-1，设置为CDN优选节点)：" && sleep 1
       echo -e "${yellow}$vm_ws_tls_link_v4${plain}\n"
@@ -2892,7 +2981,7 @@ resvmess() {
       print_qr "$vm_ws_tls_link_v6"
     else
       red "🚀【 vmess-ws-tls-$ip_tag 】节点信息如下 (建议选择3-8-1，设置为CDN优选节点)：" && sleep 2
-      local vm_ws_tls_link="vmess://$(echo '{"add":"'$s_ipcl_ws'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws_tls'","net":"ws","path":"'$uuid_vm_ws_tls'","port":"'$p_vm_ws_tls'","ps":"'vm-ws-tls-$hostname-$ip_tag'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_ws_tls_link="vmess://$(echo '{"add":"'$s_ipcl_ws'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_ws_tls'","net":"ws","path":"'$path_vm_ws_tls'","port":"'$p_vm_ws_tls'","ps":"'vm-ws-tls-$hostname-$ip_tag'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
       echo -e "${yellow}$vm_ws_tls_link${plain}"
       print_qr "$vm_ws_tls_link"
       echo "$vm_ws_tls_link" > "$SBFOLDER/vm_ws_tls.txt"
@@ -2907,8 +2996,8 @@ resvmess() {
     if [[ "$server_ip" = "dual" ]]; then
       local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
       local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-      local vm_hu_tls_link_v4="vmess://$(echo '{"add":"'$v4_addr'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_hu_tls'","net":"httpupgrade","path":"'$uuid_vm_hu_tls'","port":"'$p_vm_hu_tls'","ps":"'vm-hu-tls-$hostname-IPV4'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
-      local vm_hu_tls_link_v6="vmess://$(echo '{"add":"['$v6_addr']","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_hu_tls'","net":"httpupgrade","path":"'$uuid_vm_hu_tls'","port":"'$p_vm_hu_tls'","ps":"'vm-hu-tls-$hostname-IPV6'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_hu_tls_link_v4="vmess://$(echo '{"add":"'$v4_addr'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_hu_tls'","net":"httpupgrade","path":"'$path_vm_hu_tls'","port":"'$p_vm_hu_tls'","ps":"'vm-hu-tls-$hostname-IPV4'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_hu_tls_link_v6="vmess://$(echo '{"add":"['$v6_addr']","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_hu_tls'","net":"httpupgrade","path":"'$path_vm_hu_tls'","port":"'$p_vm_hu_tls'","ps":"'vm-hu-tls-$hostname-IPV6'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
       echo -e "$vm_hu_tls_link_v4\n$vm_hu_tls_link_v6" > "$SBFOLDER/vm_hu_tls.txt"
       red "🚀【 vmess-hu-tls-IPV4 】节点信息如下 (建议选择3-8-1，设置为CDN优选节点)：" && sleep 1
       echo -e "${yellow}$vm_hu_tls_link_v4${plain}\n"
@@ -2917,7 +3006,7 @@ resvmess() {
       echo -e "${yellow}$vm_hu_tls_link_v6${plain}\n"
       print_qr "$vm_hu_tls_link_v6"
     else
-      local vm_hu_tls_link="vmess://$(echo '{"add":"'$s_ipcl_hu'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_hu_tls'","net":"httpupgrade","path":"'$uuid_vm_hu_tls'","port":"'$p_vm_hu_tls'","ps":"'vm-hu-tls-$hostname-$ip_tag'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
+      local vm_hu_tls_link="vmess://$(echo '{"add":"'$s_ipcl_hu'","aid":"0","host":"'$tls_sni'","id":"'$uuid_vm_hu_tls'","net":"httpupgrade","path":"'$path_vm_hu_tls'","port":"'$p_vm_hu_tls'","ps":"'vm-hu-tls-$hostname-$ip_tag'","tls":"tls","sni":"'$tls_sni'","fp":"chrome","type":"none","v":"2"}' | base64 -w 0)"
       echo "$vm_hu_tls_link" > "$SBFOLDER/vm_hu_tls.txt"
       red "🚀【 vmess-hu-tls-$ip_tag 】节点信息如下 (建议选择3-8-1，设置为CDN优选节点)：" && sleep 2
       echo -e "${yellow}$vm_hu_tls_link${plain}\n"
@@ -2980,8 +3069,8 @@ restu5() {
   if [[ "$server_ip" = "dual" ]]; then
     local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
     local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-    tu_link_v4="tuic://$uuid_tu:$uuid_tu@$v4_addr:$port_tu?$tu5_params#tuic5-$hostname-IPV4"
-    tu_link_v6="tuic://$uuid_tu:$uuid_tu@[$v6_addr]:$port_tu?$tu5_params#tuic5-$hostname-IPV6"
+    tu_link_v4="tuic://$uuid_tu:$epass_tu@$v4_addr:$port_tu?$tu5_params#tuic5-$hostname-IPV4"
+    tu_link_v6="tuic://$uuid_tu:$epass_tu@[$v6_addr]:$port_tu?$tu5_params#tuic5-$hostname-IPV6"
     echo -e "$tu_link_v4\n$tu_link_v6" > "$SBFOLDER/tuic5.txt"
     red "🚀【 Tuic-v5-IPV4 】节点信息如下：" && sleep 1
     echo -e "${yellow}$tu_link_v4${plain}\n"
@@ -2990,7 +3079,7 @@ restu5() {
     echo -e "${yellow}$tu_link_v6${plain}\n"
     print_qr "$tu_link_v6"
   else
-    tu_link="tuic://$uuid_tu:$uuid_tu@$(format_uri_host "$sb_tu5_ip"):$port_tu?$tu5_params#tuic5-$hostname-$ip_tag"
+    tu_link="tuic://$uuid_tu:$epass_tu@$(format_uri_host "$sb_tu5_ip"):$port_tu?$tu5_params#tuic5-$hostname-$ip_tag"
     echo "$tu_link" > "$SBFOLDER/tuic5.txt"
     red "🚀【 Tuic-v5-$ip_tag 】节点信息如下：" && sleep 2
     echo -e "${yellow}$tu_link${plain}\n"
@@ -3090,8 +3179,8 @@ restrojan() {
     if [[ "$server_ip" = "dual" ]]; then
       local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
       local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-      local tr_ws_link_v4="trojan://$uuid_tr_ws_tls@$v4_addr:$p_tr_ws_tls?security=tls&sni=$tls_sni&type=ws&path=%2F${uuid_tr_ws_tls}&${tr_tls_params}#tr-ws-tls-$hostname-IPV4"
-      local tr_ws_link_v6="trojan://$uuid_tr_ws_tls@[$v6_addr]:$p_tr_ws_tls?security=tls&sni=$tls_sni&type=ws&path=%2F${uuid_tr_ws_tls}&${tr_tls_params}#tr-ws-tls-$hostname-IPV6"
+      local tr_ws_link_v4="trojan://$uuid_tr_ws_tls@$v4_addr:$p_tr_ws_tls?security=tls&sni=$tls_sni&type=ws&path=${epath_tr_ws_tls}&${tr_tls_params}#tr-ws-tls-$hostname-IPV4"
+      local tr_ws_link_v6="trojan://$uuid_tr_ws_tls@[$v6_addr]:$p_tr_ws_tls?security=tls&sni=$tls_sni&type=ws&path=${epath_tr_ws_tls}&${tr_tls_params}#tr-ws-tls-$hostname-IPV6"
       echo -e "$tr_ws_link_v4\n$tr_ws_link_v6" > "$SBFOLDER/tr_ws_tls.txt"
       red "🚀【 Trojan-WS-TLS-IPV4 】节点信息如下：" && sleep 1
       echo -e "${yellow}$tr_ws_link_v4${plain}\n"
@@ -3100,7 +3189,7 @@ restrojan() {
       echo -e "${yellow}$tr_ws_link_v6${plain}\n"
       print_qr "$tr_ws_link_v6"
     else
-      local tr_ws_link="trojan://$uuid_tr_ws_tls@$(format_uri_host "$s_ip_ws"):$p_tr_ws_tls?security=tls&sni=$tls_sni&type=ws&path=%2F${uuid_tr_ws_tls}&${tr_tls_params}#tr-ws-tls-$hostname-$ip_tag"
+      local tr_ws_link="trojan://$uuid_tr_ws_tls@$(format_uri_host "$s_ip_ws"):$p_tr_ws_tls?security=tls&sni=$tls_sni&type=ws&path=${epath_tr_ws_tls}&${tr_tls_params}#tr-ws-tls-$hostname-$ip_tag"
       echo "$tr_ws_link" > "$SBFOLDER/tr_ws_tls.txt"
       red "🚀【 Trojan-WS-TLS-$ip_tag 】节点信息如下：" && sleep 2
       echo -e "${yellow}$tr_ws_link${plain}\n"
@@ -3117,8 +3206,8 @@ restrojan() {
     if [[ "$server_ip" = "dual" ]]; then
       local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
       local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-      local tr_hu_link_v4="trojan://$uuid_tr_hu_tls@$v4_addr:$p_tr_hu_tls?security=tls&sni=$tls_sni&type=httpupgrade&path=%2F${uuid_tr_hu_tls}&${tr_tls_params}#tr-hu-tls-$hostname-IPV4"
-      local tr_hu_link_v6="trojan://$uuid_tr_hu_tls@[$v6_addr]:$p_tr_hu_tls?security=tls&sni=$tls_sni&type=httpupgrade&path=%2F${uuid_tr_hu_tls}&${tr_tls_params}#tr-hu-tls-$hostname-IPV6"
+      local tr_hu_link_v4="trojan://$uuid_tr_hu_tls@$v4_addr:$p_tr_hu_tls?security=tls&sni=$tls_sni&type=httpupgrade&path=${epath_tr_hu_tls}&${tr_tls_params}#tr-hu-tls-$hostname-IPV4"
+      local tr_hu_link_v6="trojan://$uuid_tr_hu_tls@[$v6_addr]:$p_tr_hu_tls?security=tls&sni=$tls_sni&type=httpupgrade&path=${epath_tr_hu_tls}&${tr_tls_params}#tr-hu-tls-$hostname-IPV6"
       echo -e "$tr_hu_link_v4\n$tr_hu_link_v6" > "$SBFOLDER/tr_hu_tls.txt"
       red "🚀【 Trojan-HTTPUpgrade-TLS-IPV4 】节点信息如下：" && sleep 1
       echo -e "${yellow}$tr_hu_link_v4${plain}\n"
@@ -3127,7 +3216,7 @@ restrojan() {
       echo -e "${yellow}$tr_hu_link_v6${plain}\n"
       print_qr "$tr_hu_link_v6"
     else
-      local tr_hu_link="trojan://$uuid_tr_hu_tls@$(format_uri_host "$s_ip_hu"):$p_tr_hu_tls?security=tls&sni=$tls_sni&type=httpupgrade&path=%2F${uuid_tr_hu_tls}&${tr_tls_params}#tr-hu-tls-$hostname-$ip_tag"
+      local tr_hu_link="trojan://$uuid_tr_hu_tls@$(format_uri_host "$s_ip_hu"):$p_tr_hu_tls?security=tls&sni=$tls_sni&type=httpupgrade&path=${epath_tr_hu_tls}&${tr_tls_params}#tr-hu-tls-$hostname-$ip_tag"
       echo "$tr_hu_link" > "$SBFOLDER/tr_hu_tls.txt"
       red "🚀【 Trojan-HTTPUpgrade-TLS-$ip_tag 】节点信息如下：" && sleep 2
       echo -e "${yellow}$tr_hu_link${plain}\n"
@@ -3282,8 +3371,8 @@ resvmess_h2_tls() {
       s_v4_h2="$tls_sni"
       s_v6_h2="$tls_sni"
     fi
-    local vm_h2_link_v4="vmess://$(echo '{"add":"'$s_v4_h2'","aid":"0","host":"'$h2_sni'","id":"'$uuid_vm_h2_tls'","net":"h2","path":"'$uuid_vm_h2_tls'","port":"'$p_vm_h2'","ps":"vm-h2-tls-'$hostname'-IPV4","tls":"tls","sni":"'$h2_sni'","type":"none","v":"2"}' | base64 -w 0)"
-    local vm_h2_link_v6="vmess://$(echo '{"add":"'$s_v6_h2'","aid":"0","host":"'$h2_sni'","id":"'$uuid_vm_h2_tls'","net":"h2","path":"'$uuid_vm_h2_tls'","port":"'$p_vm_h2'","ps":"vm-h2-tls-'$hostname'-IPV6","tls":"tls","sni":"'$h2_sni'","type":"none","v":"2"}' | base64 -w 0)"
+    local vm_h2_link_v4="vmess://$(echo '{"add":"'$s_v4_h2'","aid":"0","host":"'$h2_sni'","id":"'$uuid_vm_h2_tls'","net":"h2","path":"'$path_vm_h2_tls'","port":"'$p_vm_h2'","ps":"vm-h2-tls-'$hostname'-IPV4","tls":"tls","sni":"'$h2_sni'","type":"none","v":"2"}' | base64 -w 0)"
+    local vm_h2_link_v6="vmess://$(echo '{"add":"'$s_v6_h2'","aid":"0","host":"'$h2_sni'","id":"'$uuid_vm_h2_tls'","net":"h2","path":"'$path_vm_h2_tls'","port":"'$p_vm_h2'","ps":"vm-h2-tls-'$hostname'-IPV6","tls":"tls","sni":"'$h2_sni'","type":"none","v":"2"}' | base64 -w 0)"
     echo -e "$vm_h2_link_v4\n$vm_h2_link_v6" > "$SBFOLDER/vm_h2_tls.txt"
     red "🚀【 VMess-H2-TLS-IPV4 】节点信息如下：" && sleep 1
     echo -e "${yellow}$vm_h2_link_v4${plain}\n"
@@ -3294,7 +3383,7 @@ resvmess_h2_tls() {
   else
     local ip_tag="IPV4"
     if [[ "$server_ip" =~ : ]]; then ip_tag="IPV6"; fi
-    local vm_h2_link="vmess://$(echo '{"add":"'$s_ip_h2'","aid":"0","host":"'$h2_sni'","id":"'$uuid_vm_h2_tls'","net":"h2","path":"'$uuid_vm_h2_tls'","port":"'$p_vm_h2'","ps":"vm-h2-tls-'$hostname'-'$ip_tag'","tls":"tls","sni":"'$h2_sni'","type":"none","v":"2"}' | base64 -w 0)"
+    local vm_h2_link="vmess://$(echo '{"add":"'$s_ip_h2'","aid":"0","host":"'$h2_sni'","id":"'$uuid_vm_h2_tls'","net":"h2","path":"'$path_vm_h2_tls'","port":"'$p_vm_h2'","ps":"vm-h2-tls-'$hostname'-'$ip_tag'","tls":"tls","sni":"'$h2_sni'","type":"none","v":"2"}' | base64 -w 0)"
     echo "$vm_h2_link" > "$SBFOLDER/vm_h2_tls.txt"
     red "🚀【 VMess-H2-TLS-$ip_tag 】节点信息如下：" && sleep 2
     echo -e "${yellow}$vm_h2_link${plain}\n"
@@ -3334,8 +3423,8 @@ resvless_h2_tls() {
       s_v4_h2="$tls_sni"
       s_v6_h2="$tls_sni"
     fi
-    local vl_h2_link_v4="vless://$uuid_vl_h2@$s_v4_h2:$p_vl_h2?encryption=none&security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_vl_h2}&${vl_tls_params}#vl-h2-tls-$hostname-IPV4"
-    local vl_h2_link_v6="vless://$uuid_vl_h2@$s_v6_h2:$p_vl_h2?encryption=none&security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_vl_h2}&${vl_tls_params}#vl-h2-tls-$hostname-IPV6"
+    local vl_h2_link_v4="vless://$uuid_vl_h2@$s_v4_h2:$p_vl_h2?encryption=none&security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=${epath_vl_h2}&${vl_tls_params}#vl-h2-tls-$hostname-IPV4"
+    local vl_h2_link_v6="vless://$uuid_vl_h2@$s_v6_h2:$p_vl_h2?encryption=none&security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=${epath_vl_h2}&${vl_tls_params}#vl-h2-tls-$hostname-IPV6"
     echo -e "$vl_h2_link_v4\n$vl_h2_link_v6" > "$SBFOLDER/vl_h2_tls.txt"
     red "🚀【 VLESS-H2-TLS-IPV4 】节点信息如下：" && sleep 1
     echo -e "${yellow}$vl_h2_link_v4${plain}\n"
@@ -3346,7 +3435,7 @@ resvless_h2_tls() {
   else
     local ip_tag="IPV4"
     if [[ "$server_ip" =~ : ]]; then ip_tag="IPV6"; fi
-    local vl_h2_link="vless://$uuid_vl_h2@$(format_uri_host "$s_ip_h2"):$p_vl_h2?encryption=none&security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_vl_h2}&${vl_tls_params}#vl-h2-tls-$hostname-$ip_tag"
+    local vl_h2_link="vless://$uuid_vl_h2@$(format_uri_host "$s_ip_h2"):$p_vl_h2?encryption=none&security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=${epath_vl_h2}&${vl_tls_params}#vl-h2-tls-$hostname-$ip_tag"
     echo "$vl_h2_link" > "$SBFOLDER/vl_h2_tls.txt"
     red "🚀【 VLESS-H2-TLS-$ip_tag 】节点信息如下：" && sleep 2
     echo -e "${yellow}$vl_h2_link${plain}\n"
@@ -3385,8 +3474,8 @@ restrojan_h2_tls() {
       s_v4_h2="$tls_sni"
       s_v6_h2="$tls_sni"
     fi
-    local tr_h2_link_v4="trojan://$uuid_tr_h2_tls@$s_v4_h2:$p_tr_h2?security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_tr_h2_tls}#tr-h2-tls-$hostname-IPV4"
-    local tr_h2_link_v6="trojan://$uuid_tr_h2_tls@$s_v6_h2:$p_tr_h2?security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_tr_h2_tls}#tr-h2-tls-$hostname-IPV6"
+    local tr_h2_link_v4="trojan://$uuid_tr_h2_tls@$s_v4_h2:$p_tr_h2?security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=${epath_tr_h2_tls}#tr-h2-tls-$hostname-IPV4"
+    local tr_h2_link_v6="trojan://$uuid_tr_h2_tls@$s_v6_h2:$p_tr_h2?security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=${epath_tr_h2_tls}#tr-h2-tls-$hostname-IPV6"
     echo -e "$tr_h2_link_v4\n$tr_h2_link_v6" > "$SBFOLDER/tr_h2_tls.txt"
     red "🚀【 Trojan-H2-TLS-IPV4 】节点信息如下：" && sleep 1
     echo -e "${yellow}$tr_h2_link_v4${plain}\n"
@@ -3397,7 +3486,7 @@ restrojan_h2_tls() {
   else
     local ip_tag="IPV4"
     if [[ "$server_ip" =~ : ]]; then ip_tag="IPV6"; fi
-    local tr_h2_link="trojan://$uuid_tr_h2_tls@$(format_uri_host "$s_ip_h2"):$p_tr_h2?security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=%2F${uuid_tr_h2_tls}#tr-h2-tls-$hostname-$ip_tag"
+    local tr_h2_link="trojan://$uuid_tr_h2_tls@$(format_uri_host "$s_ip_h2"):$p_tr_h2?security=tls&sni=$h2_sni&type=h2&host=$h2_sni&path=${epath_tr_h2_tls}#tr-h2-tls-$hostname-$ip_tag"
     echo "$tr_h2_link" > "$SBFOLDER/tr_h2_tls.txt"
     red "🚀【 Trojan-H2-TLS-$ip_tag 】节点信息如下：" && sleep 2
     echo -e "${yellow}$tr_h2_link${plain}\n"
@@ -3414,8 +3503,8 @@ resvless_h2_re() {
   if [[ "$server_ip" = "dual" ]]; then
     local v4_addr=$(cat "$SBFOLDER/v4.log" 2>/dev/null)
     local v6_addr=$(cat "$SBFOLDER/v6.log" 2>/dev/null)
-    local vl_h2_re_link_v4="vless://$uuid_vl_h2_re@$v4_addr:$port_vl_h2_re?encryption=none&security=reality&sni=$vl_name&fp=$re_fp&pbk=$public_key&sid=$short_id&type=h2&path=%2F${uuid_vl_h2_re}#vl-h2-reality-$hostname-IPV4"
-    local vl_h2_re_link_v6="vless://$uuid_vl_h2_re@[$v6_addr]:$port_vl_h2_re?encryption=none&security=reality&sni=$vl_name&fp=$re_fp&pbk=$public_key&sid=$short_id&type=h2&path=%2F${uuid_vl_h2_re}#vl-h2-reality-$hostname-IPV6"
+    local vl_h2_re_link_v4="vless://$uuid_vl_h2_re@$v4_addr:$port_vl_h2_re?encryption=none&security=reality&sni=$vl_name&fp=$re_fp&pbk=$public_key&sid=$short_id&type=h2&path=${epath_vl_h2_re}#vl-h2-reality-$hostname-IPV4"
+    local vl_h2_re_link_v6="vless://$uuid_vl_h2_re@[$v6_addr]:$port_vl_h2_re?encryption=none&security=reality&sni=$vl_name&fp=$re_fp&pbk=$public_key&sid=$short_id&type=h2&path=${epath_vl_h2_re}#vl-h2-reality-$hostname-IPV6"
     echo -e "$vl_h2_re_link_v4\n$vl_h2_re_link_v6" > "$SBFOLDER/vl_h2_reality.txt"
     red "🚀【 VLESS-HTTP2-REALITY-IPV4 】节点信息如下：" && sleep 1
     echo -e "${yellow}$vl_h2_re_link_v4${plain}\n"
@@ -3426,7 +3515,7 @@ resvless_h2_re() {
   else
     local ip_tag="IPV4"
     if [[ "$server_ip" =~ : ]]; then ip_tag="IPV6"; fi
-    local vl_h2_re_link="vless://$uuid_vl_h2_re@$(format_uri_host "$server_ip"):$port_vl_h2_re?encryption=none&security=reality&sni=$vl_name&fp=$re_fp&pbk=$public_key&sid=$short_id&type=h2&path=%2F${uuid_vl_h2_re}#vl-h2-reality-$hostname-$ip_tag"
+    local vl_h2_re_link="vless://$uuid_vl_h2_re@$(format_uri_host "$server_ip"):$port_vl_h2_re?encryption=none&security=reality&sni=$vl_name&fp=$re_fp&pbk=$public_key&sid=$short_id&type=h2&path=${epath_vl_h2_re}#vl-h2-reality-$hostname-$ip_tag"
     echo "$vl_h2_re_link" > "$SBFOLDER/vl_h2_reality.txt"
     red "🚀【 VLESS-HTTP2-REALITY-$ip_tag 】节点信息如下：" && sleep 2
     echo -e "${yellow}$vl_h2_re_link${plain}\n"
@@ -3703,8 +3792,8 @@ $(echo "$cert_content" | sed 's/^/    /')"
       local node_sni="$tls_sni"
       [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
-      local vl_ws_extra=$(jq -n --arg uuid "$uuid_vl_ws" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{uuid: $uuid, transport: {type: "ws", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local vl_ws_extra=$(jq -n --arg uuid "$uuid_vl_ws" --arg path "$path_vl_ws" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{uuid: $uuid, transport: {type: "ws", path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vless-ws-tls${suffix}" "vless" "$s_addr" "$cl_p_vl_ws" "$vl_ws_extra"
       
       local cl_vl_ws_opts="  uuid: $uuid_vl_ws
@@ -3713,7 +3802,7 @@ $(echo "$cert_content" | sed 's/^/    /')"
   servername: $node_sni
 $cl_tls_caddy
   ws-opts:
-    path: \"/${uuid_vl_ws}\"
+    path: \"/${path_vl_ws}\"
     headers:
       Host: $node_sni"
       add_clash_proxy "vless-ws-tls${suffix}" "vless" "$s_addr" "$cl_p_vl_ws" "$cl_vl_ws_opts"
@@ -3733,8 +3822,8 @@ $cl_tls_caddy
       local node_sni="$tls_sni"
       [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
-      local vl_hu_extra=$(jq -n --arg uuid "$uuid_vl_hu" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{uuid: $uuid, transport: {type: "httpupgrade", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local vl_hu_extra=$(jq -n --arg uuid "$uuid_vl_hu" --arg path "$path_vl_hu" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{uuid: $uuid, transport: {type: "httpupgrade", path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vless-hu-tls${suffix}" "vless" "$s_addr" "$cl_p_vl_hu" "$vl_hu_extra"
       
       local cl_vl_hu_opts="  uuid: $uuid_vl_hu
@@ -3743,7 +3832,7 @@ $cl_tls_caddy
   servername: $node_sni
 $cl_tls_caddy
   httpupgrade-opts:
-    path: \"/${uuid_vl_hu}\"
+    path: \"/${path_vl_hu}\"
     headers:
       Host: $node_sni"
       add_clash_proxy "vless-hu-tls${suffix}" "vless" "$s_addr" "$cl_p_vl_hu" "$cl_vl_hu_opts"
@@ -3761,8 +3850,8 @@ $cl_tls_caddy
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
       
-      local vm_ws_extra=$(jq -n --arg uuid "$uuid_vm_ws" \
-        '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "ws", path: $uuid}}')
+      local vm_ws_extra=$(jq -n --arg uuid "$uuid_vm_ws" --arg path "$path_vm_ws" \
+        '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "ws", path: $path}}')
       add_sb_outbound "vmess-ws${suffix}" "vmess" "$s_addr" "$port_vm_ws" "$vm_ws_extra"
       
       local cl_vm_ws_opts="  uuid: $uuid_vm_ws
@@ -3771,7 +3860,7 @@ $cl_tls_caddy
   network: ws
   tls: false
   ws-opts:
-    path: \"/${uuid_vm_ws}\"
+    path: \"/${path_vm_ws}\"
     headers:
       Host: $tls_sni"
       add_clash_proxy "vmess-ws${suffix}" "vmess" "$s_addr" "$port_vm_ws" "$cl_vm_ws_opts"
@@ -3791,8 +3880,8 @@ $cl_tls_caddy
       local node_sni="$tls_sni"
       [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
-      local vm_ws_tls_extra=$(jq -n --arg uuid "$uuid_vm_ws_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "ws", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local vm_ws_tls_extra=$(jq -n --arg uuid "$uuid_vm_ws_tls" --arg path "$path_vm_ws_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "ws", path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vmess-ws-tls${suffix}" "vmess" "$s_addr" "$cl_p_vm_ws" "$vm_ws_tls_extra"
       
       local cl_vm_ws_tls_opts="  uuid: $uuid_vm_ws_tls
@@ -3803,7 +3892,7 @@ $cl_tls_caddy
   servername: $node_sni
 $cl_tls_caddy
   ws-opts:
-    path: \"/${uuid_vm_ws_tls}\"
+    path: \"/${path_vm_ws_tls}\"
     headers:
       Host: $node_sni"
       add_clash_proxy "vmess-ws-tls${suffix}" "vmess" "$s_addr" "$cl_p_vm_ws" "$cl_vm_ws_tls_opts"
@@ -3823,8 +3912,8 @@ $cl_tls_caddy
       local node_sni="$tls_sni"
       [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
-      local vm_hu_tls_extra=$(jq -n --arg uuid "$uuid_vm_hu_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "httpupgrade", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local vm_hu_tls_extra=$(jq -n --arg uuid "$uuid_vm_hu_tls" --arg path "$path_vm_hu_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "httpupgrade", path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vmess-hu-tls${suffix}" "vmess" "$s_addr" "$cl_p_vm_hu" "$vm_hu_tls_extra"
       
       local cl_vm_hu_tls_opts="  uuid: $uuid_vm_hu_tls
@@ -3835,7 +3924,7 @@ $cl_tls_caddy
   servername: $node_sni
 $cl_tls_caddy
   httpupgrade-opts:
-    path: \"/${uuid_vm_hu_tls}\"
+    path: \"/${path_vm_hu_tls}\"
     headers:
       Host: $node_sni"
       add_clash_proxy "vmess-hu-tls${suffix}" "vmess" "$s_addr" "$cl_p_vm_hu" "$cl_vm_hu_tls_opts"
@@ -3881,8 +3970,8 @@ $cl_tls_common"
       local node_sni="$tls_sni"
       [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
-      local tr_ws_extra=$(jq -n --arg uuid "$uuid_tr_ws_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{password: $uuid, transport: {type: "ws", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local tr_ws_extra=$(jq -n --arg uuid "$uuid_tr_ws_tls" --arg path "$path_tr_ws_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{password: $uuid, transport: {type: "ws", path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "trojan-ws-tls${suffix}" "trojan" "$s_addr" "$cl_p_tr_ws" "$tr_ws_extra"
       
       local cl_tr_ws_opts="  password: $uuid_tr_ws_tls
@@ -3891,7 +3980,7 @@ $cl_tls_common"
   servername: $node_sni
 $cl_tls_caddy
   ws-opts:
-    path: \"/${uuid_tr_ws_tls}\"
+    path: \"/${path_tr_ws_tls}\"
     headers:
       Host: $node_sni"
       add_clash_proxy "trojan-ws-tls${suffix}" "trojan" "$s_addr" "$cl_p_tr_ws" "$cl_tr_ws_opts"
@@ -3911,8 +4000,8 @@ $cl_tls_caddy
       local node_sni="$tls_sni"
       [[ "$link_cert_type" == "ip" ]] && node_sni="$s_addr"
       
-      local tr_hu_extra=$(jq -n --arg uuid "$uuid_tr_hu_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{password: $uuid, transport: {type: "httpupgrade", path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local tr_hu_extra=$(jq -n --arg uuid "$uuid_tr_hu_tls" --arg path "$path_tr_hu_tls" --arg sni "$node_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{password: $uuid, transport: {type: "httpupgrade", path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false, utls: {enabled: true, fingerprint: "chrome"}} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "trojan-hu-tls${suffix}" "trojan" "$s_addr" "$cl_p_tr_hu" "$tr_hu_extra"
       
       local cl_tr_hu_opts="  password: $uuid_tr_hu_tls
@@ -3921,7 +4010,7 @@ $cl_tls_caddy
   servername: $node_sni
 $cl_tls_caddy
   httpupgrade-opts:
-    path: \"/${uuid_tr_hu_tls}\"
+    path: \"/${path_tr_hu_tls}\"
     headers:
       Host: $node_sni"
       add_clash_proxy "trojan-hu-tls${suffix}" "trojan" "$s_addr" "$cl_p_tr_hu" "$cl_tr_hu_opts"
@@ -4012,12 +4101,12 @@ $cl_tls_common"
       
       local tu5_tls_obj=$(jq -n --arg name "$cur_tu5_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
         '{enabled: true, server_name: $name, insecure: false, alpn: ["h3"]} + (if $is_self and ($cert | length) > 0 then { certificate: [$cert] } else {} end)')
-      local tu_extra=$(jq -n --arg uuid "$uuid_tu" --argjson tls "$tu5_tls_obj" \
-        '{uuid: $uuid, password: $uuid, congestion_control: "bbr", udp_relay_mode: "native", udp_over_stream: false, zero_rtt_handshake: false, heartbeat: "10s", tls: $tls}')
+      local tu_extra=$(jq -n --arg uuid "$uuid_tu" --arg password "$pass_tu" --argjson tls "$tu5_tls_obj" \
+        '{uuid: $uuid, password: $password, congestion_control: "bbr", udp_relay_mode: "native", udp_over_stream: false, zero_rtt_handshake: false, heartbeat: "10s", tls: $tls}')
       add_sb_outbound "tuic5${suffix}" "tuic" "$s_addr" "$port_tu" "$tu_extra"
       
       local cl_tu_opts="  uuid: $uuid_tu
-  password: $uuid_tu
+  password: $pass_tu
   alpn: [h3]
   disable-sni: $is_self_signed
   reduce-rtt: true
@@ -4126,8 +4215,8 @@ $cl_tls_common"
       local ip_tag="IPV4"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
-      local vm_h2_extra=$(jq -n --arg uuid "$uuid_vm_h2_tls" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "http", host: [$sni], path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local vm_h2_extra=$(jq -n --arg uuid "$uuid_vm_h2_tls" --arg path "$path_vm_h2_tls" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{uuid: $uuid, security: "auto", packet_encoding: "packetaddr", transport: {type: "http", host: [$sni], path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vmess-h2-tls${suffix}" "vmess" "$s_addr" "$cl_p_vm_h2" "$vm_h2_extra"
       local cl_vm_h2_opts="  uuid: $uuid_vm_h2_tls
   alterId: 0
@@ -4139,7 +4228,7 @@ $cl_tls_caddy
   h2-opts:
     host:
       - $tls_sni
-    path: /$uuid_vm_h2_tls"
+    path: /$path_vm_h2_tls"
       add_clash_proxy "vmess-h2-tls${suffix}" "vmess" "$s_addr" "$cl_p_vm_h2" "$cl_vm_h2_opts"
     done
   fi
@@ -4154,8 +4243,8 @@ $cl_tls_caddy
       local ip_tag="IPV4"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
-      local vl_h2_extra=$(jq -n --arg uuid "$uuid_vl_h2" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{uuid: $uuid, transport: {type: "http", host: [$sni], path: $uuid}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local vl_h2_extra=$(jq -n --arg uuid "$uuid_vl_h2" --arg path "$path_vl_h2" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{uuid: $uuid, transport: {type: "http", host: [$sni], path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "vless-h2-tls${suffix}" "vless" "$s_addr" "$cl_p_vl_h2" "$vl_h2_extra"
       local cl_vl_h2_opts="  uuid: $uuid_vl_h2
   network: h2
@@ -4165,7 +4254,7 @@ $cl_tls_caddy
   h2-opts:
     host:
       - $tls_sni
-    path: /$uuid_vl_h2"
+    path: /$path_vl_h2"
       add_clash_proxy "vless-h2-tls${suffix}" "vless" "$s_addr" "$cl_p_vl_h2" "$cl_vl_h2_opts"
     done
   fi
@@ -4180,8 +4269,8 @@ $cl_tls_caddy
       local ip_tag="IPV4"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
-      local tr_h2_extra=$(jq -n --arg password "$uuid_tr_h2_tls" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
-        '{password: $password, transport: {type: "http", host: [$sni], path: $password}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
+      local tr_h2_extra=$(jq -n --arg password "$uuid_tr_h2_tls" --arg path "$path_tr_h2_tls" --arg sni "$tls_sni" --argjson is_self "$is_self_signed" --arg cert "$cert_content" \
+        '{password: $password, transport: {type: "http", host: [$sni], path: $path}, tls: ({enabled: true, server_name: $sni, insecure: false} + (if $is_self and ($cert | length) > 0 then {certificate: [$cert]} else {} end))}')
       add_sb_outbound "trojan-h2-tls${suffix}" "trojan" "$s_addr" "$cl_p_tr_h2" "$tr_h2_extra"
       local cl_tr_h2_opts="  password: $uuid_tr_h2_tls
   network: h2
@@ -4191,7 +4280,7 @@ $cl_tls_caddy
   h2-opts:
     host:
       - $tls_sni
-    path: /$uuid_tr_h2_tls"
+    path: /$path_tr_h2_tls"
       add_clash_proxy "trojan-h2-tls${suffix}" "trojan" "$s_addr" "$cl_p_tr_h2" "$cl_tr_h2_opts"
     done
   fi
@@ -4209,8 +4298,8 @@ $cl_tls_caddy
       local ip_tag="IPV4"
       if [[ "$s_type" == "v6" || "$s_addr" =~ : ]]; then ip_tag="IPV6"; fi
       local suffix="-$hostname-$ip_tag"
-      local vl_h2_re_extra=$(jq -n --arg uuid "$uuid_vl_h2_re" --arg name "$vl_name" --arg pbk "$public_key" --arg sid "$short_id" --arg fp "$re_fp" \
-        '{uuid: $uuid, transport: {type: "http", host: [$name], path: $uuid}, tls: {enabled: true, server_name: $name, utls: {enabled: true, fingerprint: $fp}, reality: {enabled: true, public_key: $pbk, short_id: $sid}}}')
+      local vl_h2_re_extra=$(jq -n --arg uuid "$uuid_vl_h2_re" --arg path "$path_vl_h2_re" --arg name "$vl_name" --arg pbk "$public_key" --arg sid "$short_id" --arg fp "$re_fp" \
+        '{uuid: $uuid, transport: {type: "http", host: [$name], path: $path}, tls: {enabled: true, server_name: $name, utls: {enabled: true, fingerprint: $fp}, reality: {enabled: true, public_key: $pbk, short_id: $sid}}}')
       add_sb_outbound "vless-h2-reality${suffix}" "vless" "$s_addr" "$port_vl_h2_re" "$vl_h2_re_extra"
       local cl_vl_h2_re_opts="  uuid: $uuid_vl_h2_re
   network: h2
@@ -4223,7 +4312,7 @@ $cl_tls_caddy
   h2-opts:
     host:
       - $vl_name
-    path: /$uuid_vl_h2_re"
+    path: /$path_vl_h2_re"
       add_clash_proxy "vless-h2-reality${suffix}" "vless" "$s_addr" "$port_vl_h2_re" "$cl_vl_h2_re_opts"
     done
   fi
@@ -4246,7 +4335,7 @@ $cl_tls_caddy
   fi
 
   # 14. Cloudflare Argo Tunnels
-  local argo_path="${uuid_vm_ws}"
+  local argo_path="${path_vm_ws}"
   if [[ -n "$port_vm_ws" ]]; then
     if ps -ef 2>/dev/null | grep -q '[c]loudflared.*run'; then
       local argogd=$(cat "$SBFOLDER/sbargoym.log" 2>/dev/null)
@@ -5488,7 +5577,8 @@ changeuuid() {
             --arg vl_h2_re "$uuid_vl_h2_re" \
             --arg socks_u "$socks_username" \
             --arg socks_p "$socks_password" \
-            '.inbounds[] |= (
+            --arg same "$menu" \
+            '.inbounds[] |= ((
               if .tag == "vless-reality-sb" then .users[0].uuid = $vl_re
               elif .tag == "vless-ws-tls-sb" then .users[0].uuid = $vl_ws | .transport.path = ("/" + $vl_ws)
               elif .tag == "vless-hu-tls-sb" then .users[0].uuid = $vl_hu | .transport.path = ("/" + $vl_hu)
@@ -5510,6 +5600,11 @@ changeuuid() {
               elif .tag == "vless-h2-reality-sb" then .users[0].uuid = $vl_h2_re | .transport.path = ("/" + $vl_h2_re)
               elif .tag == "socks-sb" then .users[0].username = $socks_u | .users[0].password = $socks_p
               else . end
+            )
+              # 各协议使用同一个 UUID 时，路径加上协议名称，否则 443 反代无法区分
+              | if $same != "" and .transport.path and (.tag | endswith("-tls-sb"))
+                then .transport.path += "-" + (.tag | split("-tls-sb")[0])
+                else . end
             )' "$file" > /tmp/tmp.json && mv /tmp/tmp.json "$file"
         fi
       fi
@@ -5525,6 +5620,10 @@ changeuuid() {
     if [ -n "$menu" ]; then
       vmpath=$menu
       [[ "$vmpath" != /* ]] && vmpath="/$vmpath"
+      if ! valid_path "$vmpath"; then
+        red "Path 只能包含字母、数字和 . _ ~ - /，且不能有连续的 /！" && sleep 2
+        return
+      fi
       for file in $SBFILES; do
         if [ -f "$file" ]; then
           jq --arg p "$vmpath" ' (.inbounds[] | select(.tag == "vmess-ws-sb")).transport.path = $p' "$file" > /tmp/tmp.json && mv /tmp/tmp.json "$file"
@@ -6570,7 +6669,7 @@ modify_protocol_config() {
   elif [[ "$sel_var" == "vl_ws_tls" || "$sel_var" == "vl_hu_tls" || "$sel_var" == "vl_h2_tls" || \
           "$sel_var" == "vm_ws" || "$sel_var" == "vm_ws_tls" || "$sel_var" == "vm_hu_tls" || \
           "$sel_var" == "vm_tcp" || "$sel_var" == "vm_http" || "$sel_var" == "vm_quic" || \
-          "$sel_var" == "vm_h2_tls" || "$sel_var" == "vl_h2_tls" || "$sel_var" == "tu" || "$sel_var" == "an" ]]; then
+          "$sel_var" == "vm_h2_tls" || "$sel_var" == "vl_h2_tls" || "$sel_var" == "tu" ]]; then
     has_uuid=true
   fi
 
@@ -6707,6 +6806,9 @@ modify_protocol_config() {
         return
       fi
       set_proto_mode "$sel_tag" "$new_mode"
+      if [[ "$new_mode" == "caddy" ]] && fix_caddy_paths "$sel_tag"; then
+        yellow "Path 与其他反代协议重复或无法使用，已更换为新的随机路径"
+      fi
       if [[ "$new_mode" == "caddy" ]] && ! caddy_running; then
         use_caddy="true"
         caddyservice
@@ -6824,6 +6926,14 @@ modify_protocol_config() {
         new_path="/$(cat /proc/sys/kernel/random/uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid)"
       fi
       [[ ! "$new_path" =~ ^/ ]] && new_path="/$new_path"
+      if ! valid_path "$new_path"; then
+        red "Path 只能包含字母、数字和 . _ ~ - /，且不能有连续的 /！" && sleep 2
+        return
+      fi
+      if path_in_use "$sel_tag" "$new_path"; then
+        red "Path $new_path 已被其他协议使用，请换一个！" && sleep 2
+        return
+      fi
       jq --arg p "$new_path" '.inbounds[0].transport.path = $p' "$file_path" > /tmp/tmp.json && mv /tmp/tmp.json "$file_path"
       config_changed=true
       blue "Path路径修改完成，新Path为: $new_path"
@@ -11735,28 +11845,28 @@ showprotocol() {
       print_protocol_line "VLESS-Reality" "$port_vl_re" "Reality伪装域名: $vl_name"
     fi
     if [[ -n "$port_vl_ws_tls" ]]; then
-      print_protocol_line "VLESS-WS-TLS" "$port_vl_ws_tls" "证书形式:$hy2_zs  路径: /${uuid_vl_ws}" "true" "vless-ws-tls-sb"
+      print_protocol_line "VLESS-WS-TLS" "$port_vl_ws_tls" "证书形式:$hy2_zs  路径: /${path_vl_ws}" "true" "vless-ws-tls-sb"
     fi
     if [[ -n "$port_vl_hu_tls" ]]; then
-      print_protocol_line "VLESS-HU-TLS" "$port_vl_hu_tls" "证书形式:$hy2_zs  路径: /${uuid_vl_hu}" "true" "vless-hu-tls-sb"
+      print_protocol_line "VLESS-HU-TLS" "$port_vl_hu_tls" "证书形式:$hy2_zs  路径: /${path_vl_hu}" "true" "vless-hu-tls-sb"
     fi
     if [[ -n "$port_vm_ws" ]]; then
-      print_protocol_line "VMess-WS" "$port_vm_ws" "不开启 TLS  路径: /${uuid_vm_ws}  Argo状态:$argoym"
+      print_protocol_line "VMess-WS" "$port_vm_ws" "不开启 TLS  路径: /${path_vm_ws}  Argo状态:$argoym"
     fi
     if [[ -n "$port_vm_ws_tls" ]]; then
-      print_protocol_line "VMess-WS-TLS" "$port_vm_ws_tls" "证书形式:$hy2_zs  路径: /${uuid_vm_ws_tls}" "true" "vmess-ws-tls-sb"
+      print_protocol_line "VMess-WS-TLS" "$port_vm_ws_tls" "证书形式:$hy2_zs  路径: /${path_vm_ws_tls}" "true" "vmess-ws-tls-sb"
     fi
     if [[ -n "$port_vm_hu_tls" ]]; then
-      print_protocol_line "VMess-HU-TLS" "$port_vm_hu_tls" "证书形式:$hy2_zs  路径: /${uuid_vm_hu_tls}" "true" "vmess-hu-tls-sb"
+      print_protocol_line "VMess-HU-TLS" "$port_vm_hu_tls" "证书形式:$hy2_zs  路径: /${path_vm_hu_tls}" "true" "vmess-hu-tls-sb"
     fi
     if [[ -n "$port_tr_tls" ]]; then
       print_protocol_line "Trojan-TLS" "$port_tr_tls" "证书形式:$hy2_zs"
     fi
     if [[ -n "$port_tr_ws_tls" ]]; then
-      print_protocol_line "Trojan-WS-TLS" "$port_tr_ws_tls" "证书形式:$hy2_zs  路径: /${uuid_tr_ws_tls}" "true" "trojan-ws-tls-sb"
+      print_protocol_line "Trojan-WS-TLS" "$port_tr_ws_tls" "证书形式:$hy2_zs  路径: /${path_tr_ws_tls}" "true" "trojan-ws-tls-sb"
     fi
     if [[ -n "$port_tr_hu_tls" ]]; then
-      print_protocol_line "Trojan-HU-TLS" "$port_tr_hu_tls" "证书形式:$hy2_zs  路径: /${uuid_tr_hu_tls}" "true" "trojan-hu-tls-sb"
+      print_protocol_line "Trojan-HU-TLS" "$port_tr_hu_tls" "证书形式:$hy2_zs  路径: /${path_tr_hu_tls}" "true" "trojan-hu-tls-sb"
     fi
     if [[ -n "$port_ss" ]]; then
       print_protocol_line "Shadowsocks" "$port_ss" "加密: ${ss_method:-2022-blake3-aes-128-gcm}"
@@ -11780,16 +11890,16 @@ showprotocol() {
       print_protocol_line "VMess-QUIC" "$port_vm_quic" "证书形式:$hy2_zs"
     fi
     if [[ -n "$port_vm_h2_tls" ]]; then
-      print_protocol_line "VMess-H2-TLS" "$port_vm_h2_tls" "证书形式:$hy2_zs  路径: /${uuid_vm_h2_tls}" "true" "vmess-h2-tls-sb"
+      print_protocol_line "VMess-H2-TLS" "$port_vm_h2_tls" "证书形式:$hy2_zs  路径: /${path_vm_h2_tls}" "true" "vmess-h2-tls-sb"
     fi
     if [[ -n "$port_vl_h2_tls" ]]; then
-      print_protocol_line "VLESS-H2-TLS" "$port_vl_h2_tls" "证书形式:$hy2_zs  路径: /${uuid_vl_h2}" "true" "vless-h2-tls-sb"
+      print_protocol_line "VLESS-H2-TLS" "$port_vl_h2_tls" "证书形式:$hy2_zs  路径: /${path_vl_h2}" "true" "vless-h2-tls-sb"
     fi
     if [[ -n "$port_tr_h2_tls" ]]; then
-      print_protocol_line "Trojan-H2-TLS" "$port_tr_h2_tls" "证书形式:$hy2_zs  路径: /${uuid_tr_h2_tls}" "true" "trojan-h2-tls-sb"
+      print_protocol_line "Trojan-H2-TLS" "$port_tr_h2_tls" "证书形式:$hy2_zs  路径: /${path_tr_h2_tls}" "true" "trojan-h2-tls-sb"
     fi
     if [[ -n "$port_vl_h2_re" ]]; then
-      print_protocol_line "VLESS-H2-Re" "$port_vl_h2_re" "Reality伪装域名: $vl_name  路径: /${uuid_vl_h2_re}"
+      print_protocol_line "VLESS-H2-Re" "$port_vl_h2_re" "Reality伪装域名: $vl_name  路径: /${path_vl_h2_re}"
     fi
     if [[ -n "$port_socks" ]]; then
       print_protocol_line "Socks" "$port_socks" "用户: ${socks_username}"
@@ -12452,5 +12562,6 @@ if [ -f "$SBFOLDER/sb.json" ]; then
   migrate_cert_renewal
   migrate_h2_host
   repair_proto_modes
+  repair_proto_paths
 fi
 sb
